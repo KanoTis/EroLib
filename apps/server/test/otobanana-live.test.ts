@@ -15,7 +15,7 @@ describe("otobanana live helpers", () => {
 
   it("picks exact username from search payload", () => {
     const payload = {
-      data: [
+      results: [
         { id: "u1", username: "other", name: "O" },
         { id: "u2", username: "hideyooooooooo", name: "H" },
       ],
@@ -30,13 +30,13 @@ describe("otobanana live helpers", () => {
 
   it("rejects zero or multiple exact username matches", () => {
     assert.equal(
-      pickExactUsername({ data: [{ id: "u1", username: "a" }] }, "b"),
+      pickExactUsername({ results: [{ id: "u1", username: "a" }] }, "b"),
       null,
     );
     assert.equal(
       pickExactUsername(
         {
-          data: [
+          results: [
             { id: "u1", username: "x" },
             { id: "u2", username: "x" },
           ],
@@ -49,7 +49,7 @@ describe("otobanana live helpers", () => {
 
   it("maps partial user search hits", () => {
     const hits = mapUserSearchHits({
-      data: [
+      results: [
         { id: "u1", username: "alice", name: "Alice" },
         { id: "u2", username: "alicia", name: "Alicia" },
         { id: "  ", username: "skip" },
@@ -64,33 +64,23 @@ describe("otobanana live helpers", () => {
     assert.equal(hits[1]?.authorId, "u2");
   });
 
-  it("parses onair room payload", () => {
+  it("parses livestream payload", () => {
     const room = parseOnairPayload({
-      room_id:
-        "realtime:802b8dfd-3f0c-406a-b89b-cd3333c9d971:906a876a-805c-4e36-8f2f-b3a7ace4938b",
-      post_ptr_id: "post-1",
-      stream_service: "realtime",
-      is_open: true,
-      is_adult: false,
-      listener_count: 2,
-      room_open_at: "2026-07-16T03:26:25.000000Z",
-      post: {
-        id: "post-1",
-        title: "直播标题",
-        user_id: "802b8dfd-3f0c-406a-b89b-cd3333c9d971",
-        user: {
-          id: "802b8dfd-3f0c-406a-b89b-cd3333c9d971",
-          username: "hideyooooooooo",
-          name: "🧸",
-        },
-      },
+      id: "06d3b322-331e-4c63-bd42-7cc9c320648d",
+      title: "直播标题",
+      streamerId: "0ebb6bae-2464-4f7c-b79d-0ed6320be3eb",
+      streamerName: "黒瀬よう",
+      status: "live",
+      startedAt: "2026-12-10T00:45:33.162802+09:00",
+      viewerCount: 3,
     });
     assert.ok(room);
-    assert.equal(room.authorId, "802b8dfd-3f0c-406a-b89b-cd3333c9d971");
-    assert.equal(room.username, "hideyooooooooo");
-    assert.equal(room.streamService, "realtime");
+    assert.equal(room.roomId, "06d3b322-331e-4c63-bd42-7cc9c320648d");
+    assert.equal(room.authorId, "0ebb6bae-2464-4f7c-b79d-0ed6320be3eb");
+    assert.equal(room.displayName, "黒瀬よう");
+    assert.equal(room.streamService, "rtc");
     assert.equal(room.isOpen, true);
-    assert.equal(room.postPtrId, "post-1");
+    assert.equal(room.listenerCount, 3);
   });
 
   it("returns null for offline/invalid onair payload", () => {

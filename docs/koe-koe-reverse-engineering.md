@@ -182,6 +182,23 @@ Expires: 长期 (约30天)
    GET /id/geturl.php
      → 跳转到 Twitter OAuth 授权页
      → 回调后绑定到现有账号
+
+7. Twitter登录的无浏览器实现（EroLib `mode: "twitter"`）:
+   用户只需粘贴 x.com 的 Cookie（含 `auth_token`、`ct0`），服务端完成 OAuth 1.0a：
+   ```
+   GET  https://koe-koe.com/id/geturl.php            (manual redirect, 收 PHPSESSID)
+        -> Location: https://api.twitter.com/oauth/authenticate?oauth_token=...
+   GET  <上述 Location>  Cookie: <x.com cookie>       (manual redirect)
+        已授权 -> 直接 302 回调；未授权 -> 200，读取表单隐藏字段
+        authenticity_token / oauth_token
+   POST https://api.twitter.com/oauth/authorize
+        Cookie: <x.com cookie>; x-csrf-token: <ct0>
+        authenticity_token=...&oauth_token=...
+        -> 302 https://koe-koe.com/id/callback.php?...&oauth_verifier=...
+   GET  <回调> Cookie: PHPSESSID=...                  (跟随重定向，收 login_token)
+   GET  https://koe-koe.com/mypage.php                (校验已登录)
+   ```
+   注意：X 未登录时授权页会跳到 `x.com/i/flow/login`，据此判定 Cookie 失效。
 ```
 
 ### 2.4 请求头 (登录后)

@@ -109,7 +109,7 @@ async function pickNextLiveOutFile(outDir: string): Promise<string> {
 }
 
 export interface LiveRecorder {
-  ensureStarted(job: LiveRecordJobRow, accessToken: string): Promise<void>;
+  ensureStarted(job: LiveRecordJobRow, cookie: string): Promise<void>;
   stop(jobId: number, reason?: "ended" | "failed" | "shutdown"): Promise<void>;
   stopAll(): Promise<void>;
   isActive(jobId: number): boolean;
@@ -232,15 +232,15 @@ export function createLiveRecorder(
 
   async function runNativeSession(
     job: LiveRecordJobRow,
-    accessToken: string,
+    cookie: string,
     signal: AbortSignal,
     bin: string,
   ): Promise<void> {
-    const postPtrId = job.postPtrId?.trim();
-    if (!postPtrId) {
+    const streamId = job.roomId?.trim();
+    if (!streamId) {
       await setJobState(job.id, {
         state: "blocked",
-        error: "Missing post_ptr_id for realtime join",
+        error: "Missing livestream id for WebRTC join",
       });
       return;
     }
@@ -260,15 +260,15 @@ export function createLiveRecorder(
 
     await setJobState(job.id, { state: "recording", error: null });
     console.log(
-      `[live-recorder job=${job.id}] native bin=${bin} post_ptr_id=${postPtrId}`,
+      `[live-recorder job=${job.id}] native bin=${bin} stream=${streamId}`,
     );
 
     const maxSec = Math.max(1, Math.floor(MAX_MS / 1000));
     const args = [
-      "-token",
-      accessToken,
-      "-post-ptr-id",
-      postPtrId,
+      "-cookie",
+      cookie,
+      "-stream-id",
+      streamId,
       "-out",
       outFile,
       "-max-sec",
@@ -360,18 +360,18 @@ export function createLiveRecorder(
 
   async function runSession(
     job: LiveRecordJobRow,
-    accessToken: string,
+    cookie: string,
     signal: AbortSignal,
   ): Promise<void> {
-    const postPtrId = job.postPtrId?.trim();
-    if (!postPtrId) {
+    if (!job.roomId?.trim()) {
       await setJobState(job.id, {
         state: "blocked",
-        error: "Missing post_ptr_id for realtime join",
+        error: "Missing livestream id for WebRTC join",
       });
       return;
     }
-    if ((job.streamService ?? "").toLowerCase() !== "realtime") {
+    const service = (job.streamService ?? "").toLowerCase();
+    if (service !== "realtime" && service !== "rtc") {
       await setJobState(job.id, {
         state: "blocked",
         error: `Unsupported stream_service: ${job.streamService ?? "null"}`,
@@ -391,7 +391,7 @@ export function createLiveRecorder(
       });
       return;
     }
-    await runNativeSession(job, accessToken, signal, nativeBin);
+    await runNativeSession(job, cookie, signal, nativeBin);
   }
 
   return {
@@ -402,10 +402,11 @@ export function createLiveRecorder(
       return active.size;
     },
 
-    async ensureStarted(job: LiveRecordJobRow, accessToken: string) {
+    async ensureStarted(job: LiveRecordJobRow, cookie: string) {
       if (active.has(job.id)) return;
       if (job.state !== "pending_media" && job.state !== "recording") return;
-      if ((job.streamService ?? "").toLowerCase() !== "realtime") {
+      const service = (job.streamService ?? "").toLowerCase();
+      if (service !== "realtime" && service !== "rtc") {
         if (job.state === "pending_media") {
           await setJobState(job.id, {
             state: "blocked",
@@ -414,10 +415,10 @@ export function createLiveRecorder(
         }
         return;
       }
-      if (!job.postPtrId) {
+      if (!job.roomId?.trim()) {
         await setJobState(job.id, {
           state: "blocked",
-          error: "Missing post_ptr_id",
+          error: "Missing livestream id",
         });
         return;
       }
@@ -429,7 +430,7 @@ export function createLiveRecorder(
         abort,
         done: Promise.resolve(),
       };
-      session.done = runSession(job, accessToken, abort.signal)
+      session.done = runSession(job, cookie, abort.signal)
         .catch((err: unknown) => {
           console.error(
             `[live-recorder job=${job.id}] unhandled`,

@@ -7,6 +7,7 @@ import { settings } from "./db/schema.js";
 import { createJobRunner } from "./jobs/runner.js";
 import { createLivePoller } from "./jobs/live-poller.js";
 import { createLiveHistorySyncer } from "./jobs/live-history-sync.js";
+import { createDailyBonusJob } from "./jobs/daily-bonus.js";
 import { ensureStorageRoots } from "./storage/paths.js";
 
 async function main(): Promise<void> {
@@ -45,6 +46,9 @@ async function main(): Promise<void> {
   const historySyncer = createLiveHistorySyncer(db, config);
   historySyncer.start();
 
+  const dailyBonus = createDailyBonusJob(db, config);
+  dailyBonus.start();
+
   const app = createApp({ config, db, runner, livePoller, historySyncer });
 
   serve(
@@ -67,6 +71,7 @@ async function main(): Promise<void> {
     runner.stop();
     livePoller.stop();
     historySyncer.stop();
+    dailyBonus.stop();
     client.close();
     process.exit(0);
   };

@@ -157,7 +157,11 @@ export function SettingsPage() {
             <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap" }}>
               <FormControl size="small" sx={{ minWidth: 160 }}>
                 <InputLabel>Provider</InputLabel>
-                <Select value={provider} label="Provider" onChange={(e) => setProvider(e.target.value as ProviderId)}>
+                <Select value={provider} label="Provider" onChange={(e) => {
+                  const next = e.target.value as ProviderId;
+                  setProvider(next);
+                  if (next !== "koekoe" && authMode === "twitter") setAuthMode("password");
+                }}>
                   <MenuItem value="otobanana">Otobanana</MenuItem>
                   <MenuItem value="koekoe">Koe-koe</MenuItem>
                   <MenuItem value="erovoice">Erovoice</MenuItem>
@@ -168,6 +172,7 @@ export function SettingsPage() {
                 <Select value={authMode} label="认证方式" onChange={(e) => setAuthMode(e.target.value as AuthMode)}>
                   <MenuItem value="password">账密</MenuItem>
                   <MenuItem value="cookie">Cookie / Token</MenuItem>
+                  {provider === "koekoe" && <MenuItem value="twitter">X / Twitter</MenuItem>}
                 </Select>
               </FormControl>
             </Box>
@@ -177,9 +182,16 @@ export function SettingsPage() {
                 <TextField label="用户名 / Email" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" size="small" sx={{ flex: 1 }} />
                 <TextField label="密码" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" size="small" sx={{ flex: 1 }} />
               </Box>
+            ) : authMode === "twitter" ? (
+              <TextField label="X Cookie" multiline rows={3} value={cookieHeader} onChange={(e) => setCookieHeader(e.target.value)}
+                placeholder="auth_token=...; ct0=...;"
+                helperText="粘贴浏览器 x.com 的完整 Cookie（必须含 auth_token 与 ct0），由服务端完成 OAuth 授权，不启动浏览器"
+                size="small" />
             ) : (
-              <TextField label="Cookie / JWT" multiline rows={3} value={cookieHeader} onChange={(e) => setCookieHeader(e.target.value)}
-                placeholder="Otobanana: 粘贴 JWT" helperText="Cookie 过期后需重新导入" size="small" />
+              <TextField label={provider === "otobanana" ? "Cookie" : "Cookie / Token"} multiline rows={3} value={cookieHeader} onChange={(e) => setCookieHeader(e.target.value)}
+                placeholder={provider === "otobanana" ? "session=...; device_id=...;" : "粘贴浏览器 Cookie"}
+                helperText={provider === "otobanana" ? "账密模式会自动重新登录；Cookie 模式过期后需重新粘贴" : "Cookie 过期后需重新导入"}
+                size="small" />
             )}
 
             <Button variant="contained" color="primary" disabled={providerSaving}

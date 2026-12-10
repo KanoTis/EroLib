@@ -48,7 +48,7 @@ export function createLivePoller(
   let rerun = false;
   const recorder: LiveRecorder = createLiveRecorder(db, config);
 
-  async function ensureOtobananaToken(): Promise<string | null> {
+  async function ensureOtobananaCookie(): Promise<string | null> {
     const [account] = await db
       .select()
       .from(providerAccounts)
@@ -58,7 +58,7 @@ export function createLivePoller(
     if (!account) return null;
     try {
       const session = await ensureProviderSession(db, config, account);
-      return sessionData(session).accessToken ?? null;
+      return sessionData(session).cookieHeader ?? null;
     } catch {
       return null;
     }
@@ -80,12 +80,10 @@ export function createLivePoller(
     const now = nowSql();
     const stream = (room.streamService ?? "").toLowerCase();
     const initialState =
-      stream === "realtime" && room.postPtrId
-        ? "pending_media"
-        : "blocked";
+      stream === "realtime" || stream === "rtc" ? "pending_media" : "blocked";
     const initialError =
       initialState === "blocked"
-        ? `Unsupported or incomplete media source (stream_service=${room.streamService ?? "null"}, post_ptr_id=${room.postPtrId ?? "null"})`
+        ? `Unsupported media source (stream_service=${room.streamService ?? "null"})`
         : null;
 
     try {
@@ -165,8 +163,8 @@ export function createLivePoller(
     }
   }
 
-  async function kickPendingRecorders(token: string | null): Promise<void> {
-    if (!token) return;
+  async function kickPendingRecorders(cookie: string | null): Promise<void> {
+    if (!cookie) return;
     const pending = await db
       .select()
       .from(liveRecordJobs)
@@ -180,18 +178,18 @@ export function createLivePoller(
       if (recorder.isActive(job.id)) continue;
       // Only auto-start pending_media; orphaned recording rows get re-attached
       if (job.state === "pending_media" || job.state === "recording") {
-        await recorder.ensureStarted(job, token);
+        await recorder.ensureStarted(job, cookie);
       }
     }
   }
 
   async function checkSubscription(
     sub: LiveSubscriptionRow,
-    token: string | null,
+    cookie: string | null,
   ): Promise<void> {
     const now = nowSql();
     try {
-      const room = await getUserOnair(sub.authorId, token);
+      const room = await getUserOnair(sub.authorId, cookie);
       if (room && room.isOpen) {
         let job = await ensureJob(room);
         // Same room still open but prior attempt already terminal (e.g. process
@@ -220,8 +218,8 @@ export function createLivePoller(
             .limit(1);
           job = refreshed ?? job;
         }
-        if (job && token) {
-          await recorder.ensureStarted(job, token);
+        if (job && cookie) {
+          await recorder.ensureStarted(job, cookie);
         }
         await db
           .update(liveSubscriptions)
@@ -269,13 +267,13 @@ export function createLivePoller(
           eq(liveSubscriptions.enabled, true),
         ),
       );
-    const token = await ensureOtobananaToken();
+    const cookie = await ensureOtobananaCookie();
     if (subs.length > 0) {
       await mapPool(subs, CHECK_CONCURRENCY, (sub) =>
-        checkSubscription(sub, token),
+        checkSubscription(sub, cookie),
       );
     }
-    await kickPendingRecorders(token);
+    await kickPendingRecorders(cookie);
   }
 
   async function pollNow(): Promise<void> {

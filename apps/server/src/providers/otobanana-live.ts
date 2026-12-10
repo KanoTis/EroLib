@@ -2,92 +2,75 @@ import { z } from "zod";
 import { DEFAULT_UA } from "./types.js";
 import { mapPool } from "../lib/utils.js";
 
-const AUTH_BASE = "https://otobanana.com";
-const API_BASE = "https://api.v2.otobanana.com";
+const BASE = "https://otobanana.com";
+const API_BASE = `${BASE}/api`;
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-const LiveUser = z
-  .object({
-    id: z.string().optional(),
-    username: z.string().optional(),
-    name: z.string().optional(),
-    avatar_url: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-const LivePost = z
-  .object({
-    id: z.string().optional(),
-    title: z.string().optional(),
-    text: z.string().optional(),
-    user_id: z.string().optional(),
-    user: LiveUser.optional(),
-    created_at: z.string().optional(),
-  })
-  .passthrough();
-
-const OnairRoomRaw = z
-  .object({
-    room_id: z.string().optional(),
-    room_name: z.string().nullable().optional(),
-    post_ptr_id: z.string().optional(),
-    stream_service: z.string().optional(),
-    is_open: z.boolean().optional(),
-    is_adult: z.boolean().optional(),
-    listener_count: z.number().optional(),
-    room_open_at: z.string().optional(),
-    room_close_at: z.string().optional(),
-    post: LivePost.optional(),
-  })
-  .passthrough();
-
-const OnairListResponse = z
-  .object({
-    data: z.array(OnairRoomRaw).optional(),
-  })
-  .passthrough();
-
-const UserSearchItem = z
+const ApiUser = z
   .object({
     id: z.string(),
-    username: z.string().optional(),
-    name: z.string().optional(),
+    username: z.string().nullish(),
+    name: z.string().nullish(),
+    avatarUrl: z.string().nullish(),
+    gender: z.string().nullish(),
+    isLive: z.boolean().nullish(),
   })
   .passthrough();
 
-const UserSearchResponse = z
+const UserPage = z
   .object({
-    data: z.array(UserSearchItem).optional(),
+    results: z.array(ApiUser).optional(),
+    items: z.array(ApiUser).optional(),
+    data: z.array(ApiUser).optional(),
+    next: z.string().nullish(),
+    nextCursor: z.string().nullish(),
+    next_cursor: z.string().nullish(),
   })
   .passthrough();
 
 const UserProfile = z
   .object({
     id: z.string(),
-    username: z.string().optional(),
-    name: z.string().optional(),
-    avatar_url: z.string().nullable().optional(),
+    username: z.string().nullish(),
+    name: z.string().nullish(),
+    avatarUrl: z.string().nullish(),
   })
   .passthrough();
 
-const FolloweeUser = z
+const MeResponse = z
   .object({
     id: z.string(),
-    username: z.string().optional(),
-    name: z.string().optional(),
+    username: z.string().nullish(),
   })
   .passthrough();
 
-const FolloweesPage = z
+const Livestream = z
   .object({
-    data: z.array(FolloweeUser).optional(),
-    current_page: z.number().optional(),
-    last_page: z.number().optional(),
-    per_page: z.number().optional(),
-    total: z.number().optional(),
-    next_page_url: z.string().nullable().optional(),
+    id: z.string(),
+    title: z.string().nullish(),
+    thumbnailUrl: z.string().nullish(),
+    streamerId: z.string(),
+    streamerName: z.string().nullish(),
+    streamerAvatarUrl: z.string().nullish(),
+    streamerGender: z.string().nullish(),
+    category: z.string().nullish(),
+    status: z.string().nullish(),
+    startedAt: z.string().nullish(),
+    viewerCount: z.number().nullish(),
+    visibility: z.string().nullish(),
+    isLocked: z.boolean().nullish(),
+  })
+  .passthrough();
+
+const LivestreamPage = z
+  .object({
+    items: z.array(Livestream).optional(),
+    results: z.array(Livestream).optional(),
+    next: z.string().nullish(),
+    nextCursor: z.string().nullish(),
+    next_cursor: z.string().nullish(),
   })
   .passthrough();
 
@@ -127,22 +110,22 @@ export interface FolloweeRecentRow {
   sessions: OnairRoom[];
 }
 
-function jsonHeaders(token?: string | null): Record<string, string> {
-  const headers: Record<string, string> = {
+function headers(cookie?: string | null): Record<string, string> {
+  const out: Record<string, string> = {
     "User-Agent": DEFAULT_UA,
     Accept: "application/json",
-    Origin: AUTH_BASE,
-    Referer: `${AUTH_BASE}/`,
+    Origin: BASE,
+    Referer: `${BASE}/`,
   };
-  if (token) headers.Authorization = token;
-  return headers;
+  if (cookie?.trim()) out.Cookie = cookie.trim();
+  return out;
 }
 
 async function fetchJson(
   url: string,
-  token?: string | null,
+  cookie?: string | null,
 ): Promise<{ status: number; json: unknown }> {
-  const res = await fetch(url, { headers: jsonHeaders(token) });
+  const res = await fetch(url, { headers: headers(cookie) });
   let json: unknown = null;
   try {
     json = await res.json();
@@ -152,30 +135,22 @@ async function fetchJson(
   return { status: res.status, json };
 }
 
-function mapRoom(raw: z.infer<typeof OnairRoomRaw>): OnairRoom | null {
-  const roomId = raw.room_id?.trim();
-  if (!roomId) return null;
-  const authorId =
-    raw.post?.user_id?.trim() ||
-    raw.post?.user?.id?.trim() ||
-    roomId.split(":")[1] ||
-    "";
-  if (!authorId) return null;
+/** New API streams are WebRTC; the old `stream_service` string no longer exists. */
+function mapStream(raw: z.infer<typeof Livestream>): OnairRoom {
   return {
-    roomId,
-    authorId,
-    username: raw.post?.user?.username?.trim() || null,
-    displayName: raw.post?.user?.name?.trim() || null,
-    title: raw.post?.title?.trim() || raw.room_name?.trim() || null,
-    postPtrId: raw.post_ptr_id?.trim() || raw.post?.id?.trim() || null,
-    streamService: raw.stream_service?.trim() || null,
-    // Explicit true only: historical sessions often omit or set false.
-    isOpen: raw.is_open === true,
-    isAdult: typeof raw.is_adult === "boolean" ? raw.is_adult : null,
+    roomId: raw.id,
+    authorId: raw.streamerId,
+    username: null,
+    displayName: raw.streamerName?.trim() || null,
+    title: raw.title?.trim() || null,
+    postPtrId: null,
+    streamService: "rtc",
+    isOpen: raw.status === "live",
+    isAdult: null,
     listenerCount:
-      typeof raw.listener_count === "number" ? raw.listener_count : null,
-    roomOpenAt: raw.room_open_at ?? null,
-    roomCloseAt: raw.room_close_at ?? null,
+      typeof raw.viewerCount === "number" ? raw.viewerCount : null,
+    roomOpenAt: raw.startedAt ?? null,
+    roomCloseAt: null,
   };
 }
 
@@ -187,17 +162,16 @@ export function normalizeUsernameInput(input: string): string {
   return input.trim().replace(/^@+/, "");
 }
 
-/** Pure helper for tests: exact username match against search payload. */
+/** Pure helper for tests: exact username match against `/api/streamers`. */
 export function pickExactUsername(
   payload: unknown,
   username: string,
 ): ResolvedAuthor | null {
-  const parsed = UserSearchResponse.safeParse(payload);
-  if (!parsed.success || !parsed.data.data) return null;
+  const parsed = UserPage.safeParse(payload);
+  if (!parsed.success) return null;
   const target = username.toLowerCase();
-  const hits = parsed.data.data.filter(
-    (u) => (u.username ?? "").toLowerCase() === target,
-  );
+  const hits = (parsed.data.results ?? parsed.data.items ?? parsed.data.data ?? [])
+    .filter((u) => (u.username ?? "").toLowerCase() === target);
   if (hits.length !== 1) return null;
   const hit = hits[0]!;
   return {
@@ -207,19 +181,12 @@ export function pickExactUsername(
   };
 }
 
-/** Pure helper for tests: map onair body or null on missing room. */
-export function parseOnairPayload(payload: unknown): OnairRoom | null {
-  const parsed = OnairRoomRaw.safeParse(payload);
-  if (!parsed.success) return null;
-  return mapRoom(parsed.data);
-}
-
-/** Pure helper: map partial-match search payload (all items). */
+/** Pure helper: map partial user search hits. */
 export function mapUserSearchHits(payload: unknown): ResolvedAuthor[] {
-  const parsed = UserSearchResponse.safeParse(payload);
-  if (!parsed.success || !parsed.data.data) return [];
+  const parsed = UserPage.safeParse(payload);
+  if (!parsed.success) return [];
   const out: ResolvedAuthor[] = [];
-  for (const u of parsed.data.data) {
+  for (const u of parsed.data.results ?? parsed.data.items ?? parsed.data.data ?? []) {
     const authorId = u.id?.trim();
     if (!authorId) continue;
     out.push({
@@ -231,13 +198,52 @@ export function mapUserSearchHits(payload: unknown): ResolvedAuthor[] {
   return out;
 }
 
+/** Pure helper for tests: map one livestream item to OnairRoom. */
+export function parseOnairPayload(payload: unknown): OnairRoom | null {
+  const parsed = Livestream.safeParse(payload);
+  if (!parsed.success) return null;
+  return mapStream(parsed.data);
+}
+
+interface StreamPage {
+  rooms: OnairRoom[];
+  next: string | null;
+}
+
+async function listStreamPage(
+  url: string,
+  cookie?: string | null,
+): Promise<StreamPage> {
+  const { status, json } = await fetchJson(url, cookie);
+  if (status < 200 || status >= 300) {
+    throw new Error(`Otobanana livestreams failed: HTTP ${status}`);
+  }
+  const parsed = LivestreamPage.safeParse(json);
+  if (!parsed.success) {
+    throw new Error("Otobanana livestreams invalid payload");
+  }
+  return {
+    rooms: (parsed.data.items ?? parsed.data.results ?? []).map(mapStream),
+    next: parsed.data.next ?? parsed.data.nextCursor ?? null,
+  };
+}
+
+async function listStreams(
+  query: URLSearchParams,
+  cookie?: string | null,
+): Promise<OnairRoom[]> {
+  const url = `${API_BASE}/livestreams?${query.toString()}`;
+  const page = await listStreamPage(url, cookie);
+  return page.rooms;
+}
+
 /**
  * Partial author search for subscribe UI.
- * Prefer fuzzy results; if query looks like UUID, also try direct profile lookup.
+ * The new API only exposes streamer search (`/api/streamers`).
  */
 export async function searchAuthors(
   query: string,
-  token?: string | null,
+  cookie?: string | null,
   opts?: { limit?: number },
 ): Promise<ResolvedAuthor[]> {
   const raw = query.trim();
@@ -247,7 +253,7 @@ export async function searchAuthors(
 
   if (looksLikeUuid(raw)) {
     try {
-      const profile = await fetchUserProfile(raw, token);
+      const profile = await fetchUserProfile(raw, cookie);
       byId.set(profile.authorId, {
         authorId: profile.authorId,
         username: profile.username,
@@ -258,40 +264,25 @@ export async function searchAuthors(
     }
   }
 
-  const searchTerm = looksLikeUuid(raw)
-    ? raw
-    : normalizeUsernameInput(raw);
+  const searchTerm = looksLikeUuid(raw) ? raw : normalizeUsernameInput(raw);
   if (searchTerm) {
-    for (const isAdult of [false, true] as const) {
-      const url = `${API_BASE}/api/users?is_adult=${isAdult}&search=${encodeURIComponent(searchTerm)}`;
-      const { status, json } = await fetchJson(url, token);
-      if (status < 200 || status >= 300) {
-        throw new Error(`Otobanana user search failed: HTTP ${status}`);
-      }
-      for (const hit of mapUserSearchHits(json)) {
-        if (!byId.has(hit.authorId)) byId.set(hit.authorId, hit);
-      }
+    const url = `${API_BASE}/streamers?keyword=${encodeURIComponent(searchTerm)}`;
+    const { status, json } = await fetchJson(url, cookie);
+    if (status < 200 || status >= 300) {
+      throw new Error(`Otobanana user search failed: HTTP ${status}`);
+    }
+    for (const hit of mapUserSearchHits(json)) {
+      if (!byId.has(hit.authorId)) byId.set(hit.authorId, hit);
     }
   }
 
   return [...byId.values()].slice(0, limit);
 }
 
-function mapUserProfile(json: unknown): UserProfileInfo | null {
-  const profile = UserProfile.safeParse(json);
-  if (!profile.success) return null;
-  return {
-    authorId: profile.data.id,
-    username: profile.data.username?.trim() || null,
-    displayName: profile.data.name?.trim() || null,
-    avatarUrl: profile.data.avatar_url?.trim() || null,
-  };
-}
-
-/** Fetch otobanana user profile including avatar_url (best-effort for author page). */
+/** Fetch otobanana user profile including avatar URL (best-effort). */
 export async function fetchUserProfile(
   authorId: string,
-  token?: string | null,
+  cookie?: string | null,
 ): Promise<UserProfileInfo> {
   const raw = authorId.trim();
   if (!raw) throw new Error("Author id is required");
@@ -299,8 +290,8 @@ export async function fetchUserProfile(
     throw new Error(`Author UUID required for profile lookup: ${raw}`);
   }
   const { status, json } = await fetchJson(
-    `${API_BASE}/api/users/${encodeURIComponent(raw)}`,
-    token,
+    `${API_BASE}/users/${encodeURIComponent(raw)}`,
+    cookie,
   );
   if (status === 404) {
     throw new Error(`Author UUID not found: ${raw}`);
@@ -308,22 +299,27 @@ export async function fetchUserProfile(
   if (status < 200 || status >= 300) {
     throw new Error(`Otobanana user lookup failed: HTTP ${status}`);
   }
-  const mapped = mapUserProfile(json);
-  if (!mapped) {
+  const parsed = UserProfile.safeParse(json);
+  if (!parsed.success) {
     throw new Error("Otobanana user lookup returned invalid payload");
   }
-  return mapped;
+  return {
+    authorId: parsed.data.id,
+    username: parsed.data.username?.trim() || null,
+    displayName: parsed.data.name?.trim() || null,
+    avatarUrl: parsed.data.avatarUrl?.trim() || null,
+  };
 }
 
 export async function resolveAuthorByInput(
   input: string,
-  token?: string | null,
+  cookie?: string | null,
 ): Promise<ResolvedAuthor> {
   const raw = input.trim();
   if (!raw) throw new Error("Author input is required");
 
   if (looksLikeUuid(raw)) {
-    const profile = await fetchUserProfile(raw, token);
+    const profile = await fetchUserProfile(raw, cookie);
     return {
       authorId: profile.authorId,
       username: profile.username,
@@ -334,133 +330,93 @@ export async function resolveAuthorByInput(
   const username = normalizeUsernameInput(raw);
   if (!username) throw new Error("Username is required");
 
-  const matches: ResolvedAuthor[] = [];
-  for (const isAdult of [false, true] as const) {
-    const url = `${API_BASE}/api/users?is_adult=${isAdult}&search=${encodeURIComponent(username)}`;
-    const { status, json } = await fetchJson(url, token);
-    if (status < 200 || status >= 300) {
-      throw new Error(`Otobanana user search failed: HTTP ${status}`);
-    }
-    const hit = pickExactUsername(json, username);
-    if (hit) matches.push(hit);
+  const url = `${API_BASE}/streamers?keyword=${encodeURIComponent(username)}`;
+  const { status, json } = await fetchJson(url, cookie);
+  if (status < 200 || status >= 300) {
+    throw new Error(`Otobanana user search failed: HTTP ${status}`);
   }
-
-  const byId = new Map(matches.map((m) => [m.authorId, m]));
-  if (byId.size === 0) {
+  const hit = pickExactUsername(json, username);
+  if (!hit) {
     throw new Error(`Username not found: ${username}`);
   }
-  if (byId.size > 1) {
-    throw new Error(`Username matched multiple authors: ${username}`);
-  }
-  return [...byId.values()][0]!;
+  return hit;
 }
 
 export async function getUserOnair(
   authorId: string,
-  token?: string | null,
+  cookie?: string | null,
 ): Promise<OnairRoom | null> {
-  const { status, json } = await fetchJson(
-    `${API_BASE}/api/users/${encodeURIComponent(authorId)}/onair`,
-    token,
-  );
-  if (status === 404) return null;
-  if (status < 200 || status >= 300) {
-    throw new Error(`Otobanana onair failed: HTTP ${status}`);
-  }
-  const room = parseOnairPayload(json);
-  if (!room) {
-    throw new Error("Otobanana onair returned invalid payload");
-  }
-  return room;
+  const id = authorId.trim();
+  if (!looksLikeUuid(id)) return null;
+  const query = new URLSearchParams({
+    streamerId: id,
+    status: "live",
+    sort: "new",
+  });
+  const rooms = await listStreams(query, cookie);
+  return rooms[0] ?? null;
 }
 
 export async function listFolloweeLivestreams(
-  token: string,
+  cookie: string,
 ): Promise<OnairRoom[]> {
-  const rooms: OnairRoom[] = [];
-  for (const isAdult of [false, true] as const) {
-    const { status, json } = await fetchJson(
-      `${API_BASE}/api/top/followeelivestreams?is_adult=${isAdult}`,
-      token,
-    );
-    if (status < 200 || status >= 300) {
-      throw new Error(
-        `Otobanana followee livestreams failed: HTTP ${status}`,
-      );
-    }
-    const parsed = OnairListResponse.safeParse(json);
-    if (!parsed.success) {
-      throw new Error("Otobanana followee livestreams invalid payload");
-    }
-    for (const item of parsed.data.data ?? []) {
-      const room = mapRoom(item);
-      if (room) rooms.push(room);
-    }
-  }
-  const map = new Map(rooms.map((r) => [r.roomId, r]));
-  return [...map.values()];
+  const query = new URLSearchParams({
+    tier: "following",
+    status: "live",
+    sort: "new",
+  });
+  const rooms = await listStreams(query, cookie);
+  const byId = new Map(rooms.map((r) => [r.roomId, r]));
+  return [...byId.values()];
 }
 
-/** Resolve logged-in account UUID. Session may store username in userId. */
+/** Resolve logged-in account UUID from the session cookie. */
 export async function resolveSelfAuthorId(
-  token: string,
+  cookie: string,
   sessionUserId?: string | null,
 ): Promise<string> {
   if (sessionUserId && looksLikeUuid(sessionUserId)) {
     return sessionUserId;
   }
-  if (sessionUserId) {
-    const resolved = await resolveAuthorByInput(sessionUserId, token);
-    return resolved.authorId;
+  const { status, json } = await fetchJson(`${API_BASE}/auth/me`, cookie);
+  // 204 = no session cookie / logged out.
+  if (status === 204 || status === 401) {
+    throw new Error("Otobanana session is not logged in");
   }
-  const { status, json } = await fetchJson(`${API_BASE}/api/settings`, token);
   if (status < 200 || status >= 300) {
-    throw new Error(`Otobanana settings failed: HTTP ${status}`);
+    throw new Error(`Otobanana auth/me failed: HTTP ${status}`);
   }
-  let username = "";
-  if (json && typeof json === "object" && "username" in json) {
-    const value = json.username;
-    if (typeof value === "string") username = value.trim();
+  const parsed = MeResponse.safeParse(json);
+  if (!parsed.success) {
+    throw new Error("Otobanana auth/me returned invalid payload");
   }
-  if (!username) {
-    throw new Error("Otobanana settings missing username");
-  }
-  const resolved = await resolveAuthorByInput(username, token);
-  return resolved.authorId;
+  return parsed.data.id;
 }
 
-/**
- * Paginate Otobanana followees until exhausted.
- *
- * Important: do **not** treat missing `last_page` as `current_page` — that stops
- * after page 1. Prefer last_page / next_page_url / full-page heuristic.
- */
+/** Paginate the followee list (cursor-based in the new API). */
 export async function listFolloweeAuthors(
-  token: string,
+  cookie: string,
   selfAuthorId: string,
   opts?: { maxPages?: number },
 ): Promise<FolloweeAuthor[]> {
-  // ~15–30 per page on Laravel defaults; 50 pages covers 750–1500 followees.
   const maxPages = opts?.maxPages ?? 50;
   const out: FolloweeAuthor[] = [];
   const seen = new Set<string>();
-  let page = 1;
-  while (page <= maxPages) {
-    const { status, json } = await fetchJson(
-      `${API_BASE}/api/users/${encodeURIComponent(selfAuthorId)}/followees?page=${page}`,
-      token,
-    );
+  let url: string | null =
+    `${API_BASE}/users/${encodeURIComponent(selfAuthorId)}/following?pageSize=100`;
+
+  for (let page = 0; url && page < maxPages; page += 1) {
+    const { status, json } = await fetchJson(url, cookie);
     if (status < 200 || status >= 300) {
       throw new Error(`Otobanana followees failed: HTTP ${status}`);
     }
-    const parsed = FolloweesPage.safeParse(json);
+    const parsed = UserPage.safeParse(json);
     if (!parsed.success) {
       throw new Error("Otobanana followees invalid payload");
     }
-    const pageData = parsed.data.data ?? [];
-    if (pageData.length === 0) break;
-
-    for (const u of pageData) {
+    const rows = parsed.data.results ?? parsed.data.items ?? parsed.data.data ?? [];
+    if (rows.length === 0) break;
+    for (const u of rows) {
       if (seen.has(u.id)) continue;
       seen.add(u.id);
       out.push({
@@ -469,84 +425,41 @@ export async function listFolloweeAuthors(
         displayName: u.name?.trim() || null,
       });
     }
-
-    const last = parsed.data.last_page;
-    const nextUrl = parsed.data.next_page_url;
-    const perPage = parsed.data.per_page;
-    const total = parsed.data.total;
-
-    if (typeof last === "number" && page >= last) break;
-    if (typeof total === "number" && out.length >= total) break;
-    if (nextUrl) {
-      page += 1;
-      continue;
-    }
-    // No next_page_url: keep going only when the page looks full and last/total unknown.
-    if (
-      typeof last !== "number" &&
-      typeof total !== "number" &&
-      typeof perPage === "number" &&
-      perPage > 0 &&
-      pageData.length >= perPage
-    ) {
-      page += 1;
-      continue;
-    }
-    // Fallback: full page without metadata — try one more page rather than stop at 1.
-    if (
-      typeof last !== "number" &&
-      typeof total !== "number" &&
-      !nextUrl &&
-      pageData.length >= 10
-    ) {
-      page += 1;
-      continue;
-    }
-    break;
+    const cursor =
+      parsed.data.next ?? parsed.data.nextCursor ?? parsed.data.next_cursor ?? null;
+    url = cursor
+      ? `${API_BASE}/users/${encodeURIComponent(selfAuthorId)}/following?pageSize=100&cursor=${encodeURIComponent(cursor)}`
+      : null;
   }
   return out;
 }
 
 export async function listUserRecentLivestreams(
   authorId: string,
-  token?: string | null,
-  opts?: { perAdultLimit?: number },
+  cookie?: string | null,
 ): Promise<OnairRoom[]> {
-  const perAdultLimit = opts?.perAdultLimit ?? 10;
-  const rooms: OnairRoom[] = [];
-  for (const isAdult of [false, true] as const) {
-    const { status, json } = await fetchJson(
-      `${API_BASE}/api/users/${encodeURIComponent(authorId)}/livestreams?is_adult=${isAdult}`,
-      token,
-    );
-    if (status < 200 || status >= 300) {
-      throw new Error(
-        `Otobanana user livestreams failed: HTTP ${status} (${authorId})`,
-      );
+  const id = authorId.trim();
+  if (!looksLikeUuid(id)) return [];
+  const seen = new Map<string, OnairRoom>();
+  for (const status of ["live", "ended"] as const) {
+    const query = new URLSearchParams({
+      streamerId: id,
+      status,
+      sort: "new",
+    });
+    const rooms = await listStreams(query, cookie);
+    for (const room of rooms) {
+      if (!seen.has(room.roomId)) seen.set(room.roomId, room);
     }
-    const parsed = OnairListResponse.safeParse(json);
-    if (!parsed.success) {
-      throw new Error("Otobanana user livestreams invalid payload");
-    }
-    let n = 0;
-    for (const item of parsed.data.data ?? []) {
-      const room = mapRoom(item);
-      if (!room) continue;
-      rooms.push(room);
-      n += 1;
-      if (n >= perAdultLimit) break;
-    }
+    if (status === "live" && seen.size > 0) break;
   }
-  const byId = new Map(rooms.map((r) => [r.roomId, r]));
-  return [...byId.values()].sort((a, b) => {
-    const ta = a.roomOpenAt ?? "";
-    const tb = b.roomOpenAt ?? "";
-    return tb.localeCompare(ta);
-  });
+  return [...seen.values()]
+    .sort((a, b) => (b.roomOpenAt ?? "").localeCompare(a.roomOpenAt ?? ""))
+    .slice(0, 10);
 }
 
 export async function listFolloweeRecentLivestreams(
-  token: string,
+  cookie: string,
   selfAuthorId: string,
   opts?: {
     maxFolloweePages?: number;
@@ -554,16 +467,14 @@ export async function listFolloweeRecentLivestreams(
     concurrency?: number;
   },
 ): Promise<FolloweeRecentRow[]> {
-  const followees = await listFolloweeAuthors(token, selfAuthorId, {
+  const followees = await listFolloweeAuthors(cookie, selfAuthorId, {
     maxPages: opts?.maxFolloweePages ?? 50,
   });
   const sessionsPerAuthor = opts?.sessionsPerAuthor ?? 5;
   const concurrency = opts?.concurrency ?? 4;
   const rows = await mapPool(followees, concurrency, async (author) => {
     try {
-      const sessions = await listUserRecentLivestreams(author.authorId, token, {
-        perAdultLimit: 10,
-      });
+      const sessions = await listUserRecentLivestreams(author.authorId, cookie);
       const top = sessions.slice(0, sessionsPerAuthor).map((s) => ({
         ...s,
         username: s.username ?? author.username,

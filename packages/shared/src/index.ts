@@ -1,6 +1,6 @@
 export type ProviderId = "otobanana" | "koekoe" | "erovoice";
 
-export type AuthMode = "password" | "cookie";
+export type AuthMode = "password" | "cookie" | "twitter";
 
 export type WorkStatus =
   | "discovered"

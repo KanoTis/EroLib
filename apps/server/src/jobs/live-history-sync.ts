@@ -78,8 +78,8 @@ export function createLiveHistorySyncer(
   let initialTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
 
-  async function ensureToken(): Promise<{
-    token: string;
+  async function ensureSessionCookie(): Promise<{
+    cookie: string;
     userId?: string;
   } | null> {
     const [account] = await db
@@ -92,8 +92,8 @@ export function createLiveHistorySyncer(
     try {
       const session = await ensureProviderSession(db, config, account);
       const data = sessionData(session);
-      if (!data.accessToken) return null;
-      return { token: data.accessToken, userId: data.userId };
+      if (!data.cookieHeader) return null;
+      return { cookie: data.cookieHeader, userId: data.userId };
     } catch {
       return null;
     }
@@ -219,7 +219,7 @@ export function createLiveHistorySyncer(
   }
 
   async function runSync(): Promise<void> {
-    const auth = await ensureToken();
+    const auth = await ensureSessionCookie();
     if (!auth) {
       await upsertSetting(
         db,
@@ -229,9 +229,9 @@ export function createLiveHistorySyncer(
       return;
     }
     try {
-      const selfAuthorId = await resolveSelfAuthorId(auth.token, auth.userId);
+      const selfAuthorId = await resolveSelfAuthorId(auth.cookie, auth.userId);
       // Conservative crawl: fewer pages + lower concurrency than the old live GET.
-      const rows = await listFolloweeRecentLivestreams(auth.token, selfAuthorId, {
+      const rows = await listFolloweeRecentLivestreams(auth.cookie, selfAuthorId, {
         // Must cover full followee list (listFolloweeAuthors paginates; was 6 → truncates).
         maxFolloweePages: 50,
         sessionsPerAuthor: 5,

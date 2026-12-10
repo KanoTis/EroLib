@@ -1,9 +1,15 @@
-// Package main records Otobanana Cloudflare Realtime live audio without a browser.
-// Protocol: join → track announce → add_track → renegotiate → Opus RTP → Ogg.
+// Package main records Otobanana live audio without a browser.
+//
+// New site (2026-12): Cloudflare Realtime SFU over WebRTC/Opus.
+// Flow: GET livestream (roomId) -> POST sessions -> GET tracks ->
+// POST sessions/{sid}/tracks (remote mic) -> SDP offer -> answer ->
+// PUT renegotiate -> Opus RTP -> Ogg.
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,7 +17,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,22 +24,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media/oggwriter"
 )
 
 const (
-	defaultAPIBase = "https://api.v2.otobanana.com"
-	defaultWSBase  = "wss://api.v3.otobanana.com/ws"
+	defaultAPIBase = "https://otobanana.com"
 	defaultOrigin  = "https://otobanana.com"
 	defaultUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
-	// Upstream Otobanana/CF sometimes returns empty 500 on add_track.
-	maxAddTrackAttempts = 3
-	maxJoinCycles       = 3 // initial join + re-join attempts
 )
 
 type iceServerJSON struct {
@@ -43,93 +41,90 @@ type iceServerJSON struct {
 	Credential string `json:"credential"`
 }
 
-type joinResponse struct {
-	SessionID string          `json:"sessionId"`
+type liveDetail struct {
+	ID     string `json:"id"`
+	RoomID string `json:"roomId"`
+	Status string `json:"status"`
+	Title  string `json:"title"`
+	Host   struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+	} `json:"host"`
+}
+
+type rtcSession struct {
+	SessionID  string          `json:"sessionId"`
 	IceServers []iceServerJSON `json:"iceServers"`
-	Message   string          `json:"message"`
 }
 
-type sessionDescriptionJSON struct {
-	Type string `json:"type"`
-	SDP  string `json:"sdp"`
-}
-
-type addTrackResponse struct {
-	ErrorCode                     string                  `json:"errorCode"`
-	ErrorDescription              string                  `json:"errorDescription"`
-	SessionDescription            *sessionDescriptionJSON `json:"sessionDescription"`
-	RequiresImmediateRenegotiation bool                   `json:"requiresImmediateRenegotiation"`
-	Message                       string                  `json:"message"`
-}
-
-type wsTrack struct {
+type trackRef struct {
+	UserID    string `json:"userId"`
 	SessionID string `json:"sessionId"`
 	TrackName string `json:"trackName"`
 }
 
-type wsMessage struct {
-	Type    string    `json:"type"`
-	Tracks  []wsTrack `json:"tracks"`
-	Message string    `json:"message"`
-	Count   int       `json:"count"`
+type sessionDescription struct {
+	Type string `json:"type"`
+	SDP  string `json:"sdp"`
 }
 
-type httpStatusError struct {
-	op     string
-	status int
-	body   string
+type subscribeResponse struct {
+	RequiresImmediateRenegotiation bool                `json:"requiresImmediateRenegotiation"`
+	Tracks                         []trackRef          `json:"tracks"`
+	SessionDescription             *sessionDescription `json:"sessionDescription"`
+	ErrorCode                      string              `json:"errorCode"`
+	ErrorDescription               string              `json:"errorDescription"`
 }
 
-func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("%s HTTP %d: %s", e.op, e.status, e.body)
+type recordOpts struct {
+	APIBase   string
+	Cookie    string
+	StreamID  string
+	OutPath   string
+	MaxDur    time.Duration
+	RelayOnly bool
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	var (
-		token     = flag.String("token", envOr("OTOBANANA_TOKEN", ""), "Bearer access token (or OTOBANANA_TOKEN)")
-		email     = flag.String("email", envOr("OTOBANANA_EMAIL", ""), "login email if token empty")
-		password  = flag.String("password", envOr("OTOBANANA_PASSWORD", ""), "login password if token empty")
-		postPtrID = flag.String("post-ptr-id", "", "livestream post_ptr_id (required)")
+		cookie    = flag.String("cookie", envOr("OTOBANANA_COOKIE", ""), "full otobanana.com Cookie header (access_token + refresh_token)")
+		streamID  = flag.String("stream-id", "", "livestream id (business id; roomId is resolved from it)")
 		outPath   = flag.String("out", "audio.ogg", "output Opus/Ogg path")
 		maxSec    = flag.Int("max-sec", 30, "max record duration seconds")
 		apiBase   = flag.String("api-base", defaultAPIBase, "Otobanana API base")
-		wsBase    = flag.String("ws-base", defaultWSBase, "Otobanana WS base")
-		pickLive  = flag.Bool("pick-live", false, "auto-pick an open realtime room (needs auth)")
+		pickLive  = flag.Bool("pick-live", false, "auto-pick a public live stream (needs auth)")
+		insecure  = flag.Bool("insecure", false, "skip TLS verification (debug/proxy only)")
+		relayOnly = flag.Bool("ice-relay", false, "use TURN relay candidates only (debug)")
 	)
 	flag.Parse()
+
+	if *insecure {
+		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // explicit debug flag
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	auth := strings.TrimSpace(*token)
-	if auth == "" {
-		if strings.TrimSpace(*email) == "" || strings.TrimSpace(*password) == "" {
-			log.Fatal("need -token or -email/-password (env OTOBANANA_*)")
-		}
-		t, err := signIn(*apiBase, *email, *password)
-		if err != nil {
-			log.Fatalf("signin: %v", err)
-		}
-		auth = t
-		log.Printf("signed in")
-	}
-	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		// API accepts raw accessToken in Authorization in browser path; keep as-is.
+	ck := strings.TrimSpace(*cookie)
+	if ck == "" {
+		log.Fatal("need -cookie (or OTOBANANA_COOKIE)")
 	}
 
-	ptr := strings.TrimSpace(*postPtrID)
-	if ptr == "" && *pickLive {
-		room, err := pickOpenRealtimeRoom(*apiBase, auth)
+	id := strings.TrimSpace(*streamID)
+	if id == "" && *pickLive {
+		picked, err := pickLiveStream(ctx, strings.TrimRight(*apiBase, "/"), ck)
 		if err != nil {
 			log.Fatalf("pick-live: %v", err)
 		}
-		ptr = room.PostPtrID
-		log.Printf("picked room=%s post_ptr_id=%s title=%q listeners=%d", room.RoomID, ptr, room.Title, room.Listeners)
+		id = picked
+		log.Printf("picked stream=%s", id)
 	}
-	if ptr == "" {
-		log.Fatal("need -post-ptr-id or -pick-live")
+	if id == "" {
+		log.Fatal("need -stream-id or -pick-live")
 	}
 
 	maxDur := time.Duration(*maxSec) * time.Second
@@ -138,12 +133,12 @@ func main() {
 	}
 
 	if err := record(ctx, recordOpts{
-		APIBase:   strings.TrimRight(*apiBase, "/"),
-		WSBase:    strings.TrimRight(*wsBase, "/"),
-		Token:     auth,
-		PostPtrID: ptr,
+		APIBase:  strings.TrimRight(*apiBase, "/"),
+		Cookie:   ck,
+		StreamID:  id,
 		OutPath:   *outPath,
 		MaxDur:    maxDur,
+		RelayOnly: *relayOnly,
 	}); err != nil {
 		log.Fatalf("record: %v", err)
 	}
@@ -157,159 +152,234 @@ func envOr(k, def string) string {
 	return def
 }
 
-func signIn(apiBase, email, password string) (string, error) {
-	body := map[string]string{"Email": email, "Password": password}
-	raw, status, err := httpJSON(context.Background(), http.MethodPost, apiBase+"/api/signin", "", body)
+func httpJSON(ctx context.Context, method, rawURL, cookie string, body any) ([]byte, int, error) {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, 0, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, rdr)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", defaultUA)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", defaultOrigin)
+	req.Header.Set("Referer", defaultOrigin+"/")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, res.StatusCode, err
+	}
+	return raw, res.StatusCode, nil
+}
+
+func pickLiveStream(ctx context.Context, base, cookie string) (string, error) {
+	raw, status, err := httpJSON(ctx, http.MethodGet,
+		base+"/api/livestreams?status=live&sort=new&pageSize=1", cookie, nil)
 	if err != nil {
 		return "", err
 	}
 	if status < 200 || status >= 300 {
-		return "", fmt.Errorf("HTTP %d: %s", status, truncate(string(raw), 300))
+		return "", fmt.Errorf("livestream list HTTP %d: %s", status, truncate(string(raw), 300))
 	}
-	var parsed struct {
-		AccessToken string `json:"accessToken"`
-		Message     string `json:"message"`
+	var page struct {
+		Results []struct {
+			ID string `json:"id"`
+		} `json:"results"`
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := json.Unmarshal(raw, &page); err != nil {
 		return "", err
 	}
-	if parsed.AccessToken == "" {
-		return "", fmt.Errorf("no accessToken: %s", truncate(string(raw), 300))
+	if len(page.Results) > 0 && page.Results[0].ID != "" {
+		return page.Results[0].ID, nil
 	}
-	return parsed.AccessToken, nil
+	if len(page.Items) > 0 && page.Items[0].ID != "" {
+		return page.Items[0].ID, nil
+	}
+	return "", errors.New("no live stream found")
 }
 
-type liveRoom struct {
-	RoomID    string
-	PostPtrID string
-	Title     string
-	Listeners int
+func fetchDetail(ctx context.Context, opts recordOpts) (liveDetail, error) {
+	raw, status, err := httpJSON(ctx, http.MethodGet,
+		opts.APIBase+"/api/livestreams/"+opts.StreamID, opts.Cookie, nil)
+	if err != nil {
+		return liveDetail{}, fmt.Errorf("livestream detail: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return liveDetail{}, fmt.Errorf("livestream detail HTTP %d: %s", status, truncate(string(raw), 400))
+	}
+	var d liveDetail
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return liveDetail{}, fmt.Errorf("livestream detail json: %w", err)
+	}
+	if d.RoomID == "" {
+		return liveDetail{}, errors.New("livestream detail missing roomId")
+	}
+	if d.Status != "" && d.Status != "live" {
+		return liveDetail{}, fmt.Errorf("livestream is %s", d.Status)
+	}
+	return d, nil
 }
 
-func pickOpenRealtimeRoom(apiBase, token string) (*liveRoom, error) {
-	var best *liveRoom
-	for _, adult := range []bool{true, false} {
-		raw, status, err := httpJSON(context.Background(), http.MethodGet,
-			fmt.Sprintf("%s/api/top/livestreams?is_adult=%v", apiBase, adult), token, nil)
-		if err != nil {
-			return nil, err
-		}
-		if status < 200 || status >= 300 {
-			return nil, fmt.Errorf("list HTTP %d: %s", status, truncate(string(raw), 200))
-		}
-		var body struct {
-			Data []map[string]any `json:"data"`
-		}
-		if err := json.Unmarshal(raw, &body); err != nil {
-			return nil, err
-		}
-		for _, r := range body.Data {
-			if r["is_open"] != true {
-				continue
-			}
-			if fmt.Sprint(r["stream_service"]) != "realtime" {
-				continue
-			}
-			roomID, _ := r["room_id"].(string)
-			postPtr, _ := r["post_ptr_id"].(string)
-			if roomID == "" || postPtr == "" {
-				continue
-			}
-			title := ""
-			if post, ok := r["post"].(map[string]any); ok {
-				if t, ok := post["title"].(string); ok {
-					title = t
+func createSession(ctx context.Context, opts recordOpts, roomID string) (rtcSession, error) {
+	raw, status, err := httpJSON(ctx, http.MethodPost,
+		opts.APIBase+"/api/rtc/rooms/"+roomID+"/sessions", opts.Cookie, map[string]any{})
+	if err != nil {
+		return rtcSession{}, fmt.Errorf("rtc session: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return rtcSession{}, fmt.Errorf("rtc session HTTP %d: %s", status, truncate(string(raw), 400))
+	}
+	var s rtcSession
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return rtcSession{}, fmt.Errorf("rtc session json: %w", err)
+	}
+	if s.SessionID == "" {
+		return rtcSession{}, errors.New("rtc session missing sessionId")
+	}
+	return s, nil
+}
+
+func listTracks(ctx context.Context, opts recordOpts, roomID string) ([]trackRef, error) {
+	raw, status, err := httpJSON(ctx, http.MethodGet,
+		opts.APIBase+"/api/rtc/rooms/"+roomID+"/tracks", opts.Cookie, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("tracks HTTP %d: %s", status, truncate(string(raw), 300))
+	}
+	var tracks []trackRef
+	if err := json.Unmarshal(raw, &tracks); err != nil {
+		return nil, err
+	}
+	return tracks, nil
+}
+
+func waitForHostTrack(ctx context.Context, opts recordOpts, roomID, selfSession string) (trackRef, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		tracks, err := listTracks(ctx, opts, roomID)
+		if err == nil {
+			for _, t := range tracks {
+				if t.SessionID != "" && t.SessionID != selfSession && t.TrackName != "" {
+					return t, nil
 				}
 			}
-			listeners := 0
-			switch v := r["listener_count"].(type) {
-			case float64:
-				listeners = int(v)
-			case int:
-				listeners = v
+		} else {
+			log.Printf("tracks: %v", err)
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return trackRef{}, err
 			}
-			cand := &liveRoom{RoomID: roomID, PostPtrID: postPtr, Title: title, Listeners: listeners}
-			if best == nil || cand.Listeners > best.Listeners {
-				best = cand
-			}
+			return trackRef{}, errors.New("no host track published within 30s")
+		}
+		select {
+		case <-ctx.Done():
+			return trackRef{}, ctx.Err()
+		case <-time.After(2 * time.Second):
 		}
 	}
-	if best == nil {
-		return nil, errors.New("no open realtime room")
+}
+
+func subscribeTrack(ctx context.Context, opts recordOpts, roomID, selfSession string, host trackRef) (subscribeResponse, error) {
+	body := map[string]any{
+		"tracks": []map[string]string{{
+			"location":  "remote",
+			"sessionId": host.SessionID,
+			"trackName": host.TrackName,
+		}},
 	}
-	return best, nil
-}
-
-type recordOpts struct {
-	APIBase   string
-	WSBase    string
-	Token     string
-	PostPtrID string
-	OutPath   string
-	MaxDur    time.Duration
-}
-
-func joinRealtime(ctx context.Context, opts recordOpts) (joinResponse, error) {
-	joinToken := uuid.NewString()
-	joinRaw, status, err := httpJSON(ctx, http.MethodPost,
-		fmt.Sprintf("%s/api/livestreams/realtime/%s/join", opts.APIBase, url.PathEscape(opts.PostPtrID)),
-		opts.Token,
-		map[string]string{"livestream_join_token": joinToken},
-	)
+	raw, status, err := httpJSON(ctx, http.MethodPost,
+		opts.APIBase+"/api/rtc/rooms/"+roomID+"/sessions/"+selfSession+"/tracks", opts.Cookie, body)
 	if err != nil {
-		return joinResponse{}, fmt.Errorf("join: %w", err)
+		return subscribeResponse{}, fmt.Errorf("subscribe: %w", err)
 	}
 	if status < 200 || status >= 300 {
-		return joinResponse{}, fmt.Errorf("join HTTP %d: %s", status, truncate(string(joinRaw), 400))
+		return subscribeResponse{}, fmt.Errorf("subscribe HTTP %d: %s", status, truncate(string(raw), 400))
 	}
-	var join joinResponse
-	if err := json.Unmarshal(joinRaw, &join); err != nil {
-		return joinResponse{}, fmt.Errorf("join json: %w", err)
+	var out subscribeResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return subscribeResponse{}, fmt.Errorf("subscribe json: %w", err)
 	}
-	if join.SessionID == "" {
-		return joinResponse{}, fmt.Errorf("join missing sessionId: %s", truncate(string(joinRaw), 400))
+	if out.ErrorCode != "" {
+		return out, fmt.Errorf("subscribe: %s %s", out.ErrorCode, out.ErrorDescription)
 	}
-	log.Printf("joined session=%s iceServers=%d", join.SessionID, len(join.IceServers))
-	return join, nil
+	if out.SessionDescription == nil || out.SessionDescription.SDP == "" {
+		return out, fmt.Errorf("subscribe missing offer: %s", truncate(string(raw), 300))
+	}
+	return out, nil
 }
 
-func isRetryableAddTrack(status int, err error) bool {
+func renegotiate(ctx context.Context, opts recordOpts, roomID, selfSession string, answer webrtc.SessionDescription) error {
+	raw, status, err := httpJSON(ctx, http.MethodPut,
+		opts.APIBase+"/api/rtc/rooms/"+roomID+"/sessions/"+selfSession+"/renegotiate", opts.Cookie,
+		map[string]any{
+			"sessionDescription": map[string]string{
+				"type": "answer",
+				"sdp":  answer.SDP,
+			},
+		})
 	if err != nil {
-		return true
+		return fmt.Errorf("renegotiate: %w", err)
 	}
-	return status == 429 || status >= 500
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("renegotiate HTTP %d: %s", status, truncate(string(raw), 400))
+	}
+	return nil
 }
 
-// isEmptyTrackError reports CF/Otobanana ghost tracks with no media from the
-// publisher. These must not end an otherwise healthy recording session.
-func isEmptyTrackError(err error) bool {
-	if err == nil {
-		return false
+func closeSession(opts recordOpts, roomID, selfSession string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, status, err := httpJSON(ctx, http.MethodDelete,
+		opts.APIBase+"/api/rtc/rooms/"+roomID+"/sessions/"+selfSession, opts.Cookie, nil)
+	if err != nil {
+		log.Printf("close session: %v", err)
+		return
 	}
-	s := err.Error()
-	return strings.Contains(s, "empty_track_error") ||
-		(strings.Contains(s, "missing sessionDescription") && strings.Contains(s, "empty_track"))
-}
-
-func backoffWait(ctx context.Context, attempt int) error {
-	// attempt is 1-based after a failure: 1s, 2s, 4s
-	d := time.Duration(1<<uint(attempt-1)) * time.Second
-	if d > 8*time.Second {
-		d = 8 * time.Second
-	}
-	log.Printf("backoff %s before retry", d)
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
+	log.Printf("close session status=%d", status)
 }
 
 func record(ctx context.Context, opts recordOpts) error {
-	join, err := joinRealtime(ctx, opts)
+	detail, err := fetchDetail(ctx, opts)
+	if err != nil {
+		return err
+	}
+	log.Printf("stream=%s room=%s title=%q host=%s", detail.ID, detail.RoomID, detail.Title, detail.Host.Username)
+
+	sess, err := createSession(ctx, opts, detail.RoomID)
+	if err != nil {
+		return err
+	}
+	log.Printf("rtc session=%s iceServers=%d", sess.SessionID, len(sess.IceServers))
+	defer closeSession(opts, detail.RoomID, sess.SessionID)
+
+	host, err := waitForHostTrack(ctx, opts, detail.RoomID, sess.SessionID)
+	if err != nil {
+		return err
+	}
+	log.Printf("host track session=%s name=%s", host.SessionID, host.TrackName)
+
+	sub, err := subscribeTrack(ctx, opts, detail.RoomID, sess.SessionID, host)
 	if err != nil {
 		return err
 	}
@@ -318,396 +388,128 @@ func record(ctx context.Context, opts recordOpts) error {
 	if err := mediaEngine.RegisterDefaultCodecs(); err != nil {
 		return err
 	}
-	interceptorRegistry := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, interceptorRegistry); err != nil {
+	registry := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, registry); err != nil {
 		return err
 	}
 	api := webrtc.NewAPI(
 		webrtc.WithMediaEngine(mediaEngine),
-		webrtc.WithInterceptorRegistry(interceptorRegistry),
+		webrtc.WithInterceptorRegistry(registry),
 	)
+
+	policy := webrtc.ICETransportPolicyAll
+	if opts.RelayOnly {
+		policy = webrtc.ICETransportPolicyRelay
+	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{
+		ICEServers:         toICEServers(sess.IceServers),
+		BundlePolicy:       webrtc.BundlePolicyMaxBundle,
+		ICETransportPolicy: policy,
+	})
+	if err != nil {
+		return fmt.Errorf("peer connection: %w", err)
+	}
+	defer pc.Close()
 
 	var (
-		pcMu sync.Mutex
-		pc   *webrtc.PeerConnection
+		writeMu   sync.Mutex
+		ogg       *oggwriter.OggWriter
+		oggErr    error
+		pktCount  int64
+		trackDone = make(chan struct{})
+		pcDone    = make(chan struct{})
+		onceDone  sync.Once
 	)
 
-	newPC := func(ice []iceServerJSON) (*webrtc.PeerConnection, error) {
-		peer, err := api.NewPeerConnection(webrtc.Configuration{
-			ICEServers:   toICEServers(ice),
-			BundlePolicy: webrtc.BundlePolicyMaxBundle,
-		})
-		if err != nil {
-			return nil, err
+	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		codec := track.Codec()
+		log.Printf("ontrack kind=%s codec=%s ssrc=%d", track.Kind().String(), codec.MimeType, track.SSRC())
+		if track.Kind() != webrtc.RTPCodecTypeAudio {
+			return
 		}
-		if _, err := peer.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
-			Direction: webrtc.RTPTransceiverDirectionRecvonly,
-		}); err != nil {
-			_ = peer.Close()
-			return nil, fmt.Errorf("add transceiver: %w", err)
+		writeMu.Lock()
+		if ogg == nil {
+			ogg, oggErr = oggwriter.New(opts.OutPath, 48000, 2)
 		}
-		return peer, nil
-	}
+		writer := ogg
+		writeMu.Unlock()
+		if oggErr != nil || writer == nil {
+			log.Printf("ogg writer: %v", oggErr)
+			onceDone.Do(func() { close(trackDone) })
+			return
+		}
+		defer onceDone.Do(func() { close(trackDone) })
+		for {
+			pkt, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) && !strings.Contains(readErr.Error(), "closed") {
+					log.Printf("read rtp: %v", readErr)
+				}
+				return
+			}
+			writeMu.Lock()
+			werr := writer.WriteRTP(pkt)
+			writeMu.Unlock()
+			if werr != nil {
+				log.Printf("write ogg: %v", werr)
+				return
+			}
+			pktCount++
+			if pktCount == 1 || pktCount%250 == 0 {
+				log.Printf("rtp pkt=%d", pktCount)
+			}
+		}
+	})
+	candCount := 0
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			log.Printf("ice gathering complete (%d candidates)", candCount)
+			return
+		}
+		candCount++
+	})
+	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
+		log.Printf("ice=%s", s.String())
+	})
+	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
+		log.Printf("pc=%s", s.String())
+		if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
+			onceDone.Do(func() { close(pcDone) })
+		}
+	})
 
-	pc, err = newPC(join.IceServers)
+	offer := webrtc.SessionDescription{
+		Type: webrtc.NewSDPType(sub.SessionDescription.Type),
+		SDP:  sub.SessionDescription.SDP,
+	}
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		return fmt.Errorf("set remote offer: %w", err)
+	}
+	// Pion derives recvonly transceivers from the SFU's sendonly offer.
+	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
+		return fmt.Errorf("create answer: %w", err)
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		return fmt.Errorf("set local answer: %w", err)
+	}
+	select {
+	case <-gatherComplete:
+	case <-time.After(15 * time.Second):
+		log.Printf("ice gather timeout; sending answer without all candidates")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	local := pc.LocalDescription()
+	if local == nil {
+		return errors.New("nil local description")
+	}
+	log.Printf("answer ready (%d candidates)", candCount)
+	if err := renegotiate(ctx, opts, detail.RoomID, sess.SessionID, *local); err != nil {
 		return err
 	}
-	defer func() {
-		pcMu.Lock()
-		cur := pc
-		pcMu.Unlock()
-		if cur != nil {
-			_ = cur.Close()
-		}
-	}()
-
-	ogg, err := oggwriter.New(opts.OutPath, 48000, 2)
-	if err != nil {
-		return fmt.Errorf("oggwriter: %w", err)
-	}
-	defer ogg.Close()
-
-	var (
-		bytesWritten int64
-		pktCount     int64
-		trackOnce    sync.Once
-		trackDone    = make(chan struct{})
-		writeMu      sync.Mutex
-	)
-
-	attachPCHandlers := func(peer *webrtc.PeerConnection) {
-		peer.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-			codec := track.Codec()
-			log.Printf("ontrack kind=%s codec=%s ssrc=%d", track.Kind().String(), codec.MimeType, track.SSRC())
-			if track.Kind() != webrtc.RTPCodecTypeAudio {
-				return
-			}
-			trackOnce.Do(func() {
-				go func() {
-					defer close(trackDone)
-					for {
-						pkt, _, readErr := track.ReadRTP()
-						if readErr != nil {
-							if !errors.Is(readErr, io.EOF) && !strings.Contains(readErr.Error(), "closed") {
-								log.Printf("read rtp: %v", readErr)
-							}
-							return
-						}
-						writeMu.Lock()
-						werr := ogg.WriteRTP(pkt)
-						writeMu.Unlock()
-						if werr != nil {
-							log.Printf("write ogg: %v", werr)
-							return
-						}
-						pktCount++
-						bytesWritten += int64(len(pkt.Payload))
-						if pktCount == 1 || pktCount%250 == 0 {
-							log.Printf("rtp pkt=%d payload_bytes≈%d", pktCount, bytesWritten)
-						}
-					}
-				}()
-			})
-		})
-		peer.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
-			log.Printf("ice=%s", s.String())
-		})
-		peer.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-			log.Printf("pc=%s", s.String())
-		})
-	}
-	attachPCHandlers(pc)
-
-	// Signaling WS + pull tracks.
-	done := make(chan error, 1)
-	wsURL := fmt.Sprintf("%s/livestreams/%s?token=%s",
-		opts.WSBase, url.PathEscape(opts.PostPtrID), url.QueryEscape(opts.Token))
-
-	dialer := websocket.Dialer{HandshakeTimeout: 30 * time.Second}
-	header := http.Header{}
-	header.Set("Origin", defaultOrigin)
-	header.Set("User-Agent", defaultUA)
-	conn, _, err := dialer.DialContext(ctx, wsURL, header)
-	if err != nil {
-		return fmt.Errorf("ws dial: %w", err)
-	}
-	defer conn.Close()
-	log.Printf("ws open")
-
-	var pullMu sync.Mutex
-	pulled := map[string]bool{}
-	var joinMu sync.Mutex
-
-	replacePC := func(ice []iceServerJSON) error {
-		peer, err := newPC(ice)
-		if err != nil {
-			return err
-		}
-		attachPCHandlers(peer)
-		pcMu.Lock()
-		old := pc
-		pc = peer
-		pcMu.Unlock()
-		if old != nil {
-			_ = old.Close()
-		}
-		return nil
-	}
-
-	currentPC := func() *webrtc.PeerConnection {
-		pcMu.Lock()
-		defer pcMu.Unlock()
-		return pc
-	}
-
-	currentSessionID := func() string {
-		joinMu.Lock()
-		defer joinMu.Unlock()
-		return join.SessionID
-	}
-
-	rejoin := func() error {
-		next, err := joinRealtime(ctx, opts)
-		if err != nil {
-			return err
-		}
-		if err := replacePC(next.IceServers); err != nil {
-			return err
-		}
-		joinMu.Lock()
-		join = next
-		joinMu.Unlock()
-		log.Printf("re-joined after add_track failure session=%s", next.SessionID)
-		return nil
-	}
-
-	// One add_track HTTP + optional renegotiate against current session/PC.
-	addTrackOnce := func(wanted []map[string]string) error {
-		sessionID := currentSessionID()
-		peer := currentPC()
-		if peer == nil {
-			return errors.New("peer connection is nil")
-		}
-		log.Printf("add_track n=%d session=%s", len(wanted), sessionID)
-		raw, st, err := httpJSON(ctx, http.MethodPost,
-			fmt.Sprintf("%s/api/livestreams/realtime/%s/add_track", opts.APIBase, url.PathEscape(opts.PostPtrID)),
-			opts.Token,
-			map[string]any{
-				"session_id": sessionID,
-				"payload":    map[string]any{"tracks": wanted},
-			},
-		)
-		if err != nil {
-			return fmt.Errorf("add_track transport: %w", err)
-		}
-		if st < 200 || st >= 300 {
-			return &httpStatusError{
-				op:     "add_track",
-				status: st,
-				body:   truncate(string(raw), 400),
-			}
-		}
-		var add addTrackResponse
-		if err := json.Unmarshal(raw, &add); err != nil {
-			return err
-		}
-		if add.ErrorCode != "" {
-			return fmt.Errorf("add_track: %s %s", add.ErrorCode, add.ErrorDescription)
-		}
-		if add.SessionDescription == nil || add.SessionDescription.SDP == "" {
-			return fmt.Errorf("add_track missing sessionDescription: %s", truncate(string(raw), 300))
-		}
-		offer := webrtc.SessionDescription{
-			Type: webrtc.NewSDPType(add.SessionDescription.Type),
-			SDP:  add.SessionDescription.SDP,
-		}
-		if err := peer.SetRemoteDescription(offer); err != nil {
-			return fmt.Errorf("set remote: %w", err)
-		}
-		if !add.RequiresImmediateRenegotiation {
-			log.Printf("add_track ok (no renegotiate flag)")
-			return nil
-		}
-		answer, err := peer.CreateAnswer(nil)
-		if err != nil {
-			return fmt.Errorf("create answer: %w", err)
-		}
-		gatherComplete := webrtc.GatheringCompletePromise(peer)
-		if err := peer.SetLocalDescription(answer); err != nil {
-			return fmt.Errorf("set local: %w", err)
-		}
-		select {
-		case <-gatherComplete:
-		case <-time.After(5 * time.Second):
-			log.Printf("ice gather timeout; continuing")
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		local := peer.LocalDescription()
-		if local == nil {
-			return errors.New("nil local description")
-		}
-		renRaw, renSt, err := httpJSON(ctx, http.MethodPut,
-			fmt.Sprintf("%s/api/livestreams/realtime/%s/renegotiate", opts.APIBase, url.PathEscape(opts.PostPtrID)),
-			opts.Token,
-			map[string]any{
-				"session_id": sessionID,
-				"payload": map[string]any{
-					"sessionDescription": map[string]string{
-						"type": "answer",
-						"sdp":  local.SDP,
-					},
-				},
-			},
-		)
-		if err != nil {
-			return fmt.Errorf("renegotiate transport: %w", err)
-		}
-		if renSt < 200 || renSt >= 300 {
-			return &httpStatusError{
-				op:     "renegotiate",
-				status: renSt,
-				body:   truncate(string(renRaw), 400),
-			}
-		}
-		log.Printf("renegotiate ok")
-		return nil
-	}
-
-	// 5xx/transport: up to maxAddTrackAttempts with backoff; then re-join and try again.
-	// Total join cycles (including the current session) capped at maxJoinCycles.
-	pullTracksWithRetry := func(wanted []map[string]string) error {
-		var lastErr error
-		for cycle := 1; cycle <= maxJoinCycles; cycle++ {
-			if cycle > 1 {
-				log.Printf("add_track cycle=%d/%d re-join", cycle, maxJoinCycles)
-				if err := rejoin(); err != nil {
-					return fmt.Errorf("re-join: %w", err)
-				}
-			}
-			for attempt := 1; attempt <= maxAddTrackAttempts; attempt++ {
-				err := addTrackOnce(wanted)
-				if err == nil {
-					return nil
-				}
-				lastErr = err
-				retryable := false
-				var he *httpStatusError
-				if errors.As(err, &he) {
-					retryable = isRetryableAddTrack(he.status, nil)
-				} else if strings.Contains(err.Error(), "transport:") {
-					retryable = true
-				}
-				log.Printf("add_track cycle=%d attempt=%d/%d failed: %v", cycle, attempt, maxAddTrackAttempts, err)
-				if !retryable {
-					return err
-				}
-				if attempt < maxAddTrackAttempts {
-					if err := backoffWait(ctx, attempt); err != nil {
-						return err
-					}
-				}
-			}
-			log.Printf("add_track exhausted %d attempts on cycle=%d", maxAddTrackAttempts, cycle)
-		}
-		if lastErr == nil {
-			lastErr = errors.New("add_track failed")
-		}
-		return fmt.Errorf("add_track failed after %d join cycles: %w", maxJoinCycles, lastErr)
-	}
-
-	pullTracks := func(tracks []wsTrack) error {
-		pullMu.Lock()
-		defer pullMu.Unlock()
-		sessionID := currentSessionID()
-		wanted := make([]map[string]string, 0, len(tracks))
-		keys := make([]string, 0, len(tracks))
-		for _, t := range tracks {
-			if t.SessionID == "" || t.TrackName == "" || t.SessionID == sessionID {
-				continue
-			}
-			key := t.SessionID + "|" + t.TrackName
-			if pulled[key] {
-				continue
-			}
-			keys = append(keys, key)
-			wanted = append(wanted, map[string]string{
-				"location":  "remote",
-				"trackName": t.TrackName,
-				"sessionId": t.SessionID,
-			})
-		}
-		if len(wanted) == 0 {
-			return nil
-		}
-		if err := pullTracksWithRetry(wanted); err != nil {
-			if isEmptyTrackError(err) {
-				// Ghost track: keep receiving existing RTP; do not mark pulled
-				// so a later re-announce can retry the same key.
-				names := make([]string, 0, len(wanted))
-				for _, w := range wanted {
-					names = append(names, w["trackName"])
-				}
-				log.Printf("ignore empty_track n=%d tracks=%v: %v", len(wanted), names, err)
-				return nil
-			}
-			return err
-		}
-		// Mark pulled only after successful add_track + renegotiate.
-		for _, key := range keys {
-			pulled[key] = true
-		}
-		return nil
-	}
-
-	go func() {
-		defer conn.Close()
-		for {
-			_, data, err := conn.ReadMessage()
-			if err != nil {
-				select {
-				case done <- fmt.Errorf("ws read: %w", err):
-				default:
-				}
-				return
-			}
-			var msg wsMessage
-			if err := json.Unmarshal(data, &msg); err != nil {
-				log.Printf("ws bad json: %v", err)
-				continue
-			}
-			switch msg.Type {
-			case "track":
-				if err := pullTracks(msg.Tracks); err != nil {
-					select {
-					case done <- err:
-					default:
-					}
-					return
-				}
-			case "end":
-				log.Printf("ws end")
-				select {
-				case done <- nil:
-				default:
-				}
-				return
-			case "error":
-				select {
-				case done <- fmt.Errorf("ws error: %s", msg.Message):
-				default:
-				}
-				return
-			case "ping":
-				_ = conn.WriteJSON(map[string]string{"type": "ping"})
-			case "participant":
-				// high-churn; omit to keep logs readable
-			default:
-				// ignore
-			}
-		}
-	}()
+	log.Printf("renegotiate ok; recording")
 
 	deadline := time.NewTimer(opts.MaxDur)
 	defer deadline.Stop()
@@ -717,113 +519,60 @@ func record(ctx context.Context, opts recordOpts) error {
 		log.Printf("interrupted")
 	case <-deadline.C:
 		log.Printf("max duration reached")
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			// still keep partial file if any audio
-			if pktCount == 0 {
-				return err
-			}
-			log.Printf("stop with audio after error: %v", err)
-		}
 	case <-trackDone:
 		log.Printf("track ended")
+	case <-pcDone:
+		log.Printf("peer connection closed")
 	}
 
-	// give a moment for in-flight RTP
-	select {
-	case <-time.After(500 * time.Millisecond):
-	case <-ctx.Done():
+	writeMu.Lock()
+	if ogg != nil {
+		_ = ogg.Close()
 	}
+	writeMu.Unlock()
 
 	if pktCount == 0 {
-		return errors.New("no RTP packets recorded (join/ws/add_track may have failed silently)")
+		return errors.New("no RTP packets recorded (join/subscribe/renegotiate may have failed)")
 	}
-	log.Printf("finished packets=%d payload_bytes≈%d", pktCount, bytesWritten)
+	log.Printf("finished packets=%d", pktCount)
 	return nil
 }
 
 func toICEServers(in []iceServerJSON) []webrtc.ICEServer {
-	if len(in) == 0 {
-		return []webrtc.ICEServer{{URLs: []string{"stun:stun.cloudflare.com:3478"}}}
-	}
 	out := make([]webrtc.ICEServer, 0, len(in))
 	for _, s := range in {
-		urls := normalizeURLs(s.URLs)
-		if len(urls) == 0 {
-			continue
-		}
 		out = append(out, webrtc.ICEServer{
-			URLs:       urls,
+			URLs:       normalizeURLs(s.URLs),
 			Username:   s.Username,
 			Credential: s.Credential,
 		})
-	}
-	if len(out) == 0 {
-		return []webrtc.ICEServer{{URLs: []string{"stun:stun.cloudflare.com:3478"}}}
 	}
 	return out
 }
 
 func normalizeURLs(v any) []string {
-	switch t := v.(type) {
+	switch x := v.(type) {
 	case string:
-		if t == "" {
-			return nil
+		if x != "" {
+			return []string{x}
 		}
-		return []string{t}
 	case []any:
-		var out []string
-		for _, item := range t {
-			if s, ok := item.(string); ok && s != "" {
+		out := make([]string, 0, len(x))
+		for _, e := range x {
+			if s, ok := e.(string); ok && s != "" {
 				out = append(out, s)
 			}
 		}
 		return out
 	case []string:
-		return t
-	default:
-		return nil
+		return x
 	}
-}
-
-func httpJSON(ctx context.Context, method, rawURL, token string, body any) ([]byte, int, error) {
-	var rdr io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, 0, err
-		}
-		rdr = strings.NewReader(string(b))
-	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, rdr)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", defaultUA)
-	req.Header.Set("Origin", defaultOrigin)
-	req.Header.Set("Referer", defaultOrigin+"/")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", token)
-	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	if err != nil {
-		return nil, res.StatusCode, err
-	}
-	return data, res.StatusCode, nil
+	return nil
 }
 
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return s[:n] + "…"
 }

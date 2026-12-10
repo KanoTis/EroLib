@@ -11,6 +11,10 @@ import { loadConfig } from "../src/config.js";
 import { createDb, migrate } from "../src/db/client.js";
 import { liveRecordJobs } from "../src/db/schema.js";
 import { createLiveRecorder } from "../src/jobs/live-recorder.js";
+import {
+  getSetCookieHeaders,
+  mergeCookieHeader,
+} from "../src/providers/download-utils.js";
 import { ensureStorageRoots, liveMediaDir } from "../src/storage/paths.js";
 
 const EMAIL = process.env.OTOBANANA_EMAIL;
@@ -20,96 +24,63 @@ if (!EMAIL || !PASSWORD) {
 }
 
 const RECORD_MS = Number(process.env.SMOKE_RECORD_MS ?? "25000");
-const API = "https://api.v2.otobanana.com";
+const API = "https://otobanana.com";
 
 async function signIn(): Promise<string> {
-  const res = await fetch(`${API}/api/signin`, {
+  const res = await fetch(`${API}/api/auth/login`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
-      Origin: "https://otobanana.com",
+      Origin: API,
+      Referer: `${API}/auth/signin`,
     },
-    body: JSON.stringify({ Email: EMAIL, Password: PASSWORD }),
+    body: JSON.stringify({ loginId: EMAIL, password: PASSWORD }),
   });
   const raw: unknown = await res.json();
-  if (!res.ok || !raw || typeof raw !== "object") {
-    throw new Error(`signin failed: ${res.status} ${JSON.stringify(raw)}`);
+  if (!res.ok) {
+    throw new Error(`login failed: ${res.status} ${JSON.stringify(raw)}`);
   }
-  const token = (raw as { accessToken?: string }).accessToken;
-  if (!token) throw new Error("no accessToken");
-  return token;
+  const cookie = mergeCookieHeader(undefined, getSetCookieHeaders(res));
+  if (!/access_token=/.test(cookie)) throw new Error("no access_token cookie");
+  return cookie;
 }
 
-async function pickRoom(token: string): Promise<{
+async function pickRoom(cookie: string): Promise<{
   roomId: string;
-  postPtrId: string;
   authorId: string;
   title: string | null;
-  streamService: string | null;
 }> {
-  for (const adult of [true, false]) {
-    const res = await fetch(
-      `${API}/api/top/livestreams?is_adult=${adult}`,
-      {
-        headers: {
-          Authorization: token,
-          Accept: "application/json",
-          Origin: "https://otobanana.com",
-        },
+  const res = await fetch(
+    `${API}/api/livestreams?status=live&sort=viewers&pageSize=1`,
+    {
+      headers: {
+        Cookie: cookie,
+        Accept: "application/json",
+        Origin: API,
       },
-    );
-    const body: unknown = await res.json();
-    const data =
-      body &&
-      typeof body === "object" &&
-      Array.isArray((body as { data?: unknown }).data)
-        ? (body as { data: unknown[] }).data
-        : [];
-    const open = data
-      .map((item) => {
-        if (!item || typeof item !== "object") return null;
-        const r = item as Record<string, unknown>;
-        if (r.is_open !== true) return null;
-        if (r.stream_service !== "realtime") return null;
-        const roomId = typeof r.room_id === "string" ? r.room_id : null;
-        const postPtrId =
-          typeof r.post_ptr_id === "string" ? r.post_ptr_id : null;
-        const parts = roomId?.split(":") ?? [];
-        const authorId = parts[1] ?? null;
-        const post =
-          r.post && typeof r.post === "object"
-            ? (r.post as Record<string, unknown>)
-            : null;
-        const title =
-          post && typeof post.title === "string" ? post.title : null;
-        if (!roomId || !postPtrId || !authorId) return null;
-        return {
-          roomId,
-          postPtrId,
-          authorId,
-          title,
-          streamService: "realtime" as const,
-          listeners:
-            typeof r.listener_count === "number" ? r.listener_count : 0,
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null)
-      .sort((a, b) => b.listeners - a.listeners);
-    if (open[0]) {
-      const r = open[0];
-      console.log(
-        "picked room",
-        r.roomId,
-        "listeners",
-        r.listeners,
-        "title",
-        r.title,
-      );
-      return r;
-    }
-  }
-  throw new Error("no open realtime room");
+    },
+  );
+  const body: unknown = await res.json();
+  const data =
+    body &&
+    typeof body === "object" &&
+    Array.isArray((body as { results?: unknown }).results)
+      ? (body as { results: Record<string, unknown>[] }).results
+      : [];
+  const live = data.find((r) => typeof r.id === "string");
+  if (!live) throw new Error("no live stream");
+  const id = String(live.id);
+  const detail = await fetch(`${API}/api/livestreams/${id}`, {
+    headers: { Cookie: cookie, Accept: "application/json", Origin: API },
+  });
+  const room = (await detail.json()) as Record<string, unknown>;
+  console.log("picked stream", id, "room", room.roomId, "title", live.title);
+  return {
+    roomId: id,
+    authorId: typeof live.streamerId === "string" ? live.streamerId : "",
+    title: typeof live.title === "string" ? live.title : null,
+  };
 }
 
 async function main(): Promise<void> {
@@ -122,9 +93,9 @@ async function main(): Promise<void> {
   const { db, client } = createDb(config.dataDir);
   await migrate(client);
 
-  const token = await signIn();
+  const cookie = await signIn();
   console.log("signed in");
-  const room = await pickRoom(token);
+  const room = await pickRoom(cookie);
 
   const now = new Date()
     .toISOString()
@@ -138,8 +109,8 @@ async function main(): Promise<void> {
       provider: "otobanana",
       authorId: room.authorId,
       roomId: room.roomId,
-      postPtrId: room.postPtrId,
-      streamService: room.streamService,
+      postPtrId: null,
+      streamService: "rtc",
       title: room.title,
       state: "pending_media",
       startedAt: now,
@@ -152,7 +123,7 @@ async function main(): Promise<void> {
   console.log("job id", job.id);
 
   const recorder = createLiveRecorder(db, config);
-  await recorder.ensureStarted(job, token);
+  await recorder.ensureStarted(job, cookie);
   console.log(`recording for ${RECORD_MS}ms...`);
   await new Promise((r) => setTimeout(r, RECORD_MS));
   await recorder.stop(job.id, "shutdown");

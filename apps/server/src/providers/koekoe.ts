@@ -80,6 +80,135 @@ function looksLoggedIn(html: string): boolean {
   return false;
 }
 
+/**
+ * Koe-koe Twitter (X) login without a browser.
+ *
+ * The site starts an OAuth 1.0a handshake at /id/geturl.php; a logged-in X
+ * session cookie (auth_token + ct0) is enough to authorize it server-side:
+ * GET the authenticate page, read authenticity_token, POST /oauth/authorize,
+ * then follow the callback to koe-koe and capture login_token.
+ */
+async function loginWithTwitter(xCookie: string): Promise<Session> {
+  const cookie = xCookie.trim();
+  if (!/(?:^|;\s*)auth_token=/i.test(cookie)) {
+    throw new Error(
+      "X cookie missing auth_token (paste the full browser Cookie for x.com)",
+    );
+  }
+  if (!/(?:^|;\s*)ct0=/i.test(cookie)) {
+    throw new Error("X cookie missing ct0 (needed for the authorize POST)");
+  }
+
+  // 1. Ask koe-koe for the Twitter authorize URL (sets PHPSESSID).
+  const start = await fetch(`${BASE}/id/geturl.php`, {
+    headers: { "User-Agent": DEFAULT_UA },
+    redirect: "manual",
+  });
+  let koeCookie = mergeCookieHeader(undefined, getSetCookieHeaders(start));
+  await start.text().catch(() => "");
+  const startUrl = start.headers.get("location") ?? "";
+  if (!/^https:\/\/api\.twitter\.com\/oauth\/(?:authenticate|authorize)\?/i.test(startUrl)) {
+    throw new Error(
+      "Koe-koe Twitter login unavailable (site did not redirect to X)",
+    );
+  }
+
+  // 2. Authorize the koe-koe app with the X session.
+  let callbackUrl = "";
+  const authRes = await fetch(startUrl, {
+    headers: {
+      "User-Agent": DEFAULT_UA,
+      Accept: "text/html,application/xhtml+xml",
+      Cookie: cookie,
+    },
+    redirect: "manual",
+  });
+  if (authRes.status >= 300 && authRes.status < 400) {
+    callbackUrl = authRes.headers.get("location") ?? "";
+  } else {
+    const html = await authRes.text();
+    if (/action=["']https:\/\/x\.com\/i\/flow\/login["']/i.test(html)) {
+      throw new Error("X cookie expired or invalid (login required)");
+    }
+    const authenticity =
+      /<input[^>]*name=["']authenticity_token["'][^>]*value=["']([^"']+)["']/i.exec(
+        html,
+      )?.[1] ?? "";
+    const oauthToken =
+      /<input[^>]*name=["']oauth_token["'][^>]*value=["']([^"']+)["']/i.exec(
+        html,
+      )?.[1] ?? new URL(startUrl).searchParams.get("oauth_token") ?? "";
+    if (!authenticity || !oauthToken) {
+      throw new Error(
+        "X authorize form not found (cookie may be missing ct0)",
+      );
+    }
+    const body = new URLSearchParams({
+      authenticity_token: decodeHtmlEntities(authenticity),
+      oauth_token: oauthToken,
+    });
+    const res = await fetch("https://api.twitter.com/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "User-Agent": DEFAULT_UA,
+        Accept: "text/html,application/xhtml+xml",
+        Cookie: cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "x-csrf-token": /(?:^|;\s*)ct0=([^;]+)/i.exec(cookie)?.[1] ?? "",
+        Origin: "https://x.com",
+        Referer: startUrl,
+      },
+      body,
+      redirect: "manual",
+    });
+    callbackUrl = res.headers.get("location") ?? "";
+    if (!callbackUrl) {
+      throw new Error(`X authorize failed (HTTP ${res.status})`);
+    }
+  }
+
+  if (!/^https:\/\/koe-koe\.com\//i.test(callbackUrl)) {
+    if (/x\.com|twitter\.com/i.test(callbackUrl)) {
+      throw new Error("X cookie expired or invalid (login required)");
+    }
+    throw new Error(
+      `Unexpected X OAuth callback: ${callbackUrl.slice(0, 100)}`,
+    );
+  }
+
+  // 3. Follow the callback on koe-koe; login_token arrives here.
+  let nextUrl: string | null = callbackUrl;
+  for (let hop = 0; hop < 4 && nextUrl; hop += 1) {
+    const hopUrl: URL = new URL(nextUrl, BASE);
+    if (hopUrl.hostname !== "koe-koe.com") break;
+    const res = await fetch(hopUrl.toString(), {
+      headers: {
+        "User-Agent": DEFAULT_UA,
+        Accept: "text/html,application/xhtml+xml",
+        Cookie: koeCookie,
+        Referer: `${BASE}/login.php?op=login`,
+      },
+      redirect: "manual",
+    });
+    koeCookie = mergeCookieHeader(koeCookie, getSetCookieHeaders(res));
+    await res.text().catch(() => "");
+    const loc =
+      res.status >= 300 && res.status < 400
+        ? res.headers.get("location")
+        : null;
+    nextUrl = loc ? new URL(loc, hopUrl).toString() : null;
+  }
+
+  // 4. Confirm the session actually works.
+  const my = await fetchHtml(`${BASE}/mypage.php`, koeCookie);
+  if (!looksLoggedIn(my.html)) {
+    throw new Error(
+      "Koe-koe Twitter login failed (X account may not be linked to a koe-koe account)",
+    );
+  }
+  return { provider: "koekoe", data: { cookieHeader: my.cookieHeader } };
+}
+
 export function parseBookmarkIds(html: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
@@ -766,6 +895,11 @@ export const koekoeProvider: Provider = {
   id: "koekoe",
 
   async login(auth: ProviderAuth): Promise<Session> {
+    if (auth.mode === "twitter") {
+      const xCookie = auth.cookieHeader?.trim();
+      if (!xCookie) throw new Error("X (Twitter) cookie required");
+      return loginWithTwitter(xCookie);
+    }
     if (auth.mode === "cookie") {
       const cookie = auth.cookieHeader?.trim();
       if (!cookie) throw new Error("Cookie header required");
@@ -837,7 +971,10 @@ export const koekoeProvider: Provider = {
     try {
       const cookie = requireCookie(session);
       const my = await fetchHtml(`${BASE}/mypage.php`, cookie);
-      return looksLoggedIn(my.html);
+      if (!looksLoggedIn(my.html)) return false;
+      // Persist any rotated PHPSESSID/login_token so long runs keep working.
+      session.data.cookieHeader = my.cookieHeader;
+      return true;
     } catch {
       return false;
     }

@@ -15,91 +15,182 @@ import {
   mergeCookieHeader,
 } from "./download-utils.js";
 import type { Provider } from "./types.js";
-import { DEFAULT_UA, sessionData } from "./types.js";
+import { DEFAULT_UA } from "./types.js";
 
-const AUTH_BASE = "https://otobanana.com";
-const API_BASE = "https://api.v2.otobanana.com";
+const BASE = "https://otobanana.com";
+const API_BASE = `${BASE}/api`;
+const MIN_REQUEST_GAP_MS = 1000;
+const ACCESS_COOKIE = "access_token";
+const REFRESH_COOKIE = "refresh_token";
+const ACCESS_TTL_SECONDS = 900;
 
-const SignInResponse = z
-  .object({
-    accessToken: z.string().optional(),
-    access_token: z.string().optional(),
-    token: z.string().optional(),
-    refreshToken: z.string().optional(),
-    refresh_token: z.string().optional(),
-    expireIn: z.number().optional(),
-    data: z
-      .object({
-        accessToken: z.string().optional(),
-        token: z.string().optional(),
-        refreshToken: z.string().optional(),
-      })
-      .optional(),
-    message: z.string().optional(),
-    code: z.union([z.string(), z.number()]).optional(),
-  })
-  .passthrough();
-
-const CastUser = z
-  .object({
-    id: z.string().optional(),
-    name: z.string().optional(),
-    username: z.string().optional(),
-    avatar_url: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-const CastPost = z
-  .object({
-    id: z.string().optional(),
-    title: z.string().optional(),
-    text: z.string().optional(),
-    user_id: z.string().optional(),
-    user: CastUser.optional(),
-    created_at: z.string().optional(),
-  })
-  .passthrough();
-
-const CastPayload = z
-  .object({
-    audio_url: z.string().nullable().optional(),
-    duration_time: z.string().nullable().optional(),
-    post_ptr_id: z.string().optional(),
-    thumbnail_url: z.string().nullable().optional(),
-    post: CastPost.optional(),
-    id: z.string().optional(),
-    title: z.string().optional(),
-  })
-  .passthrough();
-
-const LikeListItem = z
+const ApiUser = z
   .object({
     id: z.string(),
-    title: z.string().optional(),
-    text: z.string().optional(),
-    user_id: z.string().optional(),
-    user: CastUser.optional(),
-    cast: CastPayload.optional(),
-    created_at: z.string().optional(),
+    username: z.string().nullish(),
+    name: z.string().nullish(),
+    avatarUrl: z.string().nullish(),
   })
   .passthrough();
 
-const LikesPage = z
+const VoicePayload = z
   .object({
-    data: z.array(LikeListItem).optional(),
-    next_page_url: z.string().nullable().optional(),
-    next_cursor: z.string().nullable().optional(),
-    casts: z.array(CastPayload).optional(),
-    results: z.array(LikeListItem).optional(),
-    next: z.string().nullable().optional(),
+    id: z.string().optional(),
+    durationSeconds: z.number().nullish(),
+    playCount: z.number().nullish(),
+    audioUrl: z.string().nullish(),
+    audioUrlExpiresAt: z.string().nullish(),
+    fallbackAudioUrl: z.string().nullish(),
+    fallbackAudioUrlExpiresAt: z.string().nullish(),
+    peaksUrl: z.string().nullish(),
+    thumbnailUrl: z.string().nullish(),
   })
   .passthrough();
 
-const SettingsResponse = z
+const SalePayload = z
   .object({
-    username: z.string().optional(),
+    price: z.number().nullish(),
+    previewSeconds: z.number().nullish(),
+    previewChars: z.number().nullish(),
   })
   .passthrough();
+
+const VoicePostPayload = z
+  .object({
+    id: z.string(),
+    title: z.string().nullish(),
+    visibility: z.string().nullish(),
+    isLocked: z.boolean().nullish(),
+    price: z.number().nullish(),
+    coverImageUrl: z.string().nullish(),
+    authorId: z.string().nullish(),
+    authorName: z.string().nullish(),
+    authorUsername: z.string().nullish(),
+    durationSeconds: z.number().nullish(),
+  })
+  .passthrough();
+
+const PostPayload = z
+  .object({
+    id: z.string(),
+    authorId: z.string().nullish(),
+    author: ApiUser.nullish(),
+    postType: z.string().nullish(),
+    visibility: z.string().nullish(),
+    isLocked: z.boolean().nullish(),
+    sale: SalePayload.nullish(),
+    status: z.string().nullish(),
+    publishedAt: z.string().nullish(),
+    createdAt: z.string().nullish(),
+    title: z.string().nullish(),
+    body: z.string().nullish(),
+    voice: VoicePayload.nullish(),
+    voicePost: VoicePostPayload.nullish(),
+  })
+  .passthrough();
+
+const PostPage = z
+  .object({
+    results: z.array(z.unknown()).optional(),
+    items: z.array(z.unknown()).optional(),
+    nextCursor: z.string().nullish(),
+    next_cursor: z.string().nullish(),
+    next: z.string().nullish(),
+  })
+  .passthrough();
+
+const PurchaseAuthor = z
+  .object({
+    id: z.string().optional(),
+    username: z.string().nullish(),
+    name: z.string().nullish(),
+  })
+  .passthrough();
+
+const PurchaseItem = z
+  .object({
+    id: z.string(),
+    post_id: z.string(),
+    post_type: z.string().nullish(),
+    title: z.string().nullish(),
+    author: PurchaseAuthor.nullish(),
+    state: z.string().nullish(),
+    available_until: z.string().nullish(),
+  })
+  .passthrough();
+
+const PurchasePage = z
+  .object({
+    results: z.array(z.unknown()).optional(),
+    next: z.string().nullish(),
+  })
+  .passthrough();
+
+const MeResponse = z
+  .object({
+    id: z.string(),
+    username: z.string().nullish(),
+    name: z.string().nullish(),
+    email: z.string().nullish(),
+    birthdayRequired: z.boolean().nullish(),
+    birthdayRequest: z.string().nullish(),
+    lockedUntil: z.string().nullish(),
+  })
+  .passthrough();
+
+const LoginResponse = z
+  .object({
+    user: ApiUser.optional(),
+    stepUpRequired: z.boolean().optional(),
+    stepUpToken: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .passthrough();
+
+type Post = z.infer<typeof PostPayload>;
+
+export class OtobananaApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "OtobananaApiError";
+  }
+}
+
+function errorCode(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  const data = (raw as Record<string, unknown>).data;
+  if (data && typeof data === "object") {
+    const code = (data as Record<string, unknown>).code;
+    if (typeof code === "string") return code;
+  }
+  return "";
+}
+
+function cookieValue(header: string, name: string): string | null {
+  const m = new RegExp(`(?:^|;\\s*)${name}=([^;]*)`, "i").exec(header);
+  if (!m?.[1]) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+function noteAccessExpiry(session: Session, setCookies: string[]): void {
+  const sc = setCookies.find((c) =>
+    new RegExp(`^${ACCESS_COOKIE}=`).test(c),
+  );
+  if (!sc) return;
+  const maxAge = /Max-Age=(\d+)/i.exec(sc)?.[1];
+  const seconds = maxAge ? Number.parseInt(maxAge, 10) : ACCESS_TTL_SECONDS;
+  session.data.accessTokenExpiresAt = new Date(
+    Date.now() + seconds * 1000,
+  ).toISOString();
+}
 
 async function renameSafe(src: string, dest: string): Promise<void> {
   try {
@@ -110,268 +201,561 @@ async function renameSafe(src: string, dest: string): Promise<void> {
   }
 }
 
-function extractAccessToken(raw: unknown): string | null {
-  const parsed = SignInResponse.safeParse(raw);
-  if (!parsed.success) return null;
-  const v = parsed.data;
-  return (
-    v.accessToken ??
-    v.access_token ??
-    v.token ??
-    v.data?.accessToken ??
-    v.data?.token ??
-    null
+function errorDetail(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  const obj = raw as Record<string, unknown>;
+  const data = obj.data;
+  const message =
+    typeof obj.message === "string"
+      ? obj.message
+      : data && typeof data === "object" && typeof (data as Record<string, unknown>).message === "string"
+        ? String((data as Record<string, unknown>).message)
+        : "";
+  const code =
+    data && typeof data === "object" && typeof (data as Record<string, unknown>).code === "string"
+      ? String((data as Record<string, unknown>).code)
+      : "";
+  return [code, message].filter(Boolean).join(": ");
+}
+
+function requireCookie(session: Session): string {
+  const cookie = session.data.cookieHeader;
+  if (typeof cookie !== "string" || !cookie.trim()) {
+    throw new Error("Missing Otobanana cookie session");
+  }
+  return cookie;
+}
+
+function rememberCookies(session: Session, res: Response): void {
+  const setCookies = getSetCookieHeaders(res);
+  const merged = mergeCookieHeader(requireCookieSafe(session), setCookies);
+  if (merged) session.data.cookieHeader = merged;
+  noteAccessExpiry(session, setCookies);
+}
+
+function hasSessionCookie(session: Session): boolean {
+  const cookie = requireCookieSafe(session);
+  return Boolean(
+    cookieValue(cookie, ACCESS_COOKIE) || cookieValue(cookie, REFRESH_COOKIE),
   );
 }
 
-function extractRefreshToken(raw: unknown): string | undefined {
-  const parsed = SignInResponse.safeParse(raw);
-  if (!parsed.success) return undefined;
-  const v = parsed.data;
-  return (
-    v.refreshToken ??
-    v.refresh_token ??
-    v.data?.refreshToken ??
-    undefined
-  );
-}
-
-function signInErrorMessage(status: number, raw: unknown): string {
-  const parsed = SignInResponse.safeParse(raw);
-  const detail = parsed.success
-    ? [parsed.data.code, parsed.data.message].filter(Boolean).join(": ")
+function requireCookieSafe(session: Session): string {
+  return typeof session.data.cookieHeader === "string"
+    ? session.data.cookieHeader
     : "";
-  return detail
-    ? `Otobanana login failed: HTTP ${status} — ${detail}`
-    : `Otobanana login failed: HTTP ${status}`;
 }
 
-function parseDuration(durationTime: string | null | undefined): number | null {
-  if (!durationTime) return null;
-  const parts = durationTime.split(":").map((p) => Number.parseInt(p, 10));
-  if (parts.some((n) => !Number.isFinite(n))) return null;
-  if (parts.length === 3) {
-    return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
+/** Exchange the refresh cookie for a fresh access cookie (tokens rotate). */
+async function refreshSession(session: Session): Promise<void> {
+  const cookie = requireCookieSafe(session);
+  if (!cookieValue(cookie, REFRESH_COOKIE)) {
+    throw new OtobananaApiError(
+      401,
+      "no_refresh_token",
+      "Otobanana session expired (no refresh token); re-save the account",
+    );
   }
-  if (parts.length === 2) {
-    return (parts[0] ?? 0) * 60 + (parts[1] ?? 0);
-  }
-  return null;
-}
-
-function castToRef(cast: z.infer<typeof CastPayload>): RemoteWorkRef | null {
-  const workId = cast.post_ptr_id ?? cast.post?.id ?? cast.id ?? null;
-  if (!workId) return null;
-  const authorId = cast.post?.user_id ?? cast.post?.user?.id ?? null;
-  const title = cast.post?.title ?? cast.title ?? undefined;
-  const authorName =
-    cast.post?.user?.name ?? cast.post?.user?.username ?? undefined;
-  return {
-    provider: "otobanana",
-    workId,
-    authorId,
-    title,
-    authorName,
-  };
-}
-
-function likeItemToRef(
-  item: z.infer<typeof LikeListItem>,
-): RemoteWorkRef | null {
-  if (item.cast) {
-    const fromCast = castToRef(item.cast);
-    if (fromCast) {
-      return {
-        ...fromCast,
-        workId: fromCast.workId || item.id,
-        authorId: fromCast.authorId ?? item.user_id ?? item.user?.id ?? null,
-        title: fromCast.title ?? item.title,
-        authorName:
-          fromCast.authorName ?? item.user?.name ?? item.user?.username,
-      };
-    }
-  }
-  return {
-    provider: "otobanana",
-    workId: item.id,
-    authorId: item.user_id ?? item.user?.id ?? null,
-    title: item.title,
-    authorName: item.user?.name ?? item.user?.username,
-  };
-}
-
-function userIdFromSettings(raw: unknown): string | null {
-  const parsed = SettingsResponse.safeParse(raw);
-  if (!parsed.success) return null;
-  const username = parsed.data.username?.trim();
-  return username || null;
-}
-
-function castToMeta(
-  cast: z.infer<typeof CastPayload>,
-  workId: string,
-): WorkMetadata {
-  const post = cast.post;
-  const audioUrl = cast.audio_url;
-  if (!audioUrl) {
-    throw new Error(`Otobanana cast ${workId} missing audio_url`);
-  }
-  return {
-    provider: "otobanana",
-    workId: post?.id ?? cast.post_ptr_id ?? workId,
-    authorId: post?.user_id ?? post?.user?.id ?? null,
-    authorName: post?.user?.name ?? post?.user?.username ?? undefined,
-    title: post?.title ?? cast.title ?? workId,
-    description: post?.text ?? undefined,
-    durationSeconds: parseDuration(cast.duration_time),
-    audioUrl,
-    coverUrl: cast.thumbnail_url ?? post?.user?.avatar_url ?? null,
-    sourceUrl: `https://otobanana.com/general/cast/${post?.id ?? cast.post_ptr_id ?? workId}`,
-    createdAt: post?.created_at ?? null,
-  };
-}
-
-async function apiGet(token: string, url: string): Promise<unknown> {
-  const res = await fetch(url, {
+  const res = await fetch(`${API_BASE}/auth/refresh`, {
+    method: "POST",
     headers: {
-      Authorization: token,
+      "Content-Type": "application/json",
       "User-Agent": DEFAULT_UA,
       Accept: "application/json",
-      Origin: AUTH_BASE,
+      Origin: BASE,
+      Referer: `${BASE}/`,
+      Cookie: cookie,
     },
+    body: "{}",
+    redirect: "manual",
   });
+  const setCookies = getSetCookieHeaders(res);
+  const merged = mergeCookieHeader(cookie, setCookies);
+  if (merged) session.data.cookieHeader = merged;
+  noteAccessExpiry(session, setCookies);
+  await res.text().catch(() => "");
   if (!res.ok) {
-    throw new Error(`Otobanana API ${res.status}: ${url}`);
+    throw new OtobananaApiError(
+      res.status,
+      "refresh_failed",
+      `Otobanana session refresh failed: HTTP ${res.status}`,
+    );
+  }
+}
+
+/**
+ * Refresh before the 15-minute access cookie expires. With an unknown expiry
+ * (cookie pasted from a browser) refresh only when the access cookie is gone.
+ */
+async function ensureAccess(session: Session): Promise<void> {
+  const cookie = requireCookieSafe(session);
+  // Anonymous public reads carry no session cookies at all.
+  if (!cookieValue(cookie, ACCESS_COOKIE) && !cookieValue(cookie, REFRESH_COOKIE)) {
+    return;
+  }
+  const raw = session.data.accessTokenExpiresAt;
+  const expiresAt = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+  if (Number.isFinite(expiresAt)) {
+    if (expiresAt - Date.now() > 60_000) return;
+    await refreshSession(session);
+    return;
+  }
+  if (!cookieValue(requireCookieSafe(session), ACCESS_COOKIE)) {
+    await refreshSession(session);
+  }
+}
+
+function jsonHeaders(cookie: string): Record<string, string> {
+  return {
+    "User-Agent": DEFAULT_UA,
+    Accept: "application/json",
+    Origin: BASE,
+    Referer: `${BASE}/`,
+    ...(cookie ? { Cookie: cookie } : {}),
+  };
+}
+
+async function apiFetch(
+  session: Session,
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  await ensureAccess(session);
+  const run = (): Promise<Response> =>
+    fetch(url, {
+      ...init,
+      headers: {
+        ...jsonHeaders(requireCookieSafe(session)),
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+      redirect: "follow",
+    });
+  let res = await run();
+  if (res.status === 401) {
+    const raw: unknown = await res.clone().json().catch(() => null);
+    if (errorCode(raw) === "invalid_access_token") {
+      await refreshSession(session);
+      res = await run();
+    }
+  }
+  rememberCookies(session, res);
+  return res;
+}
+
+async function apiGetJson(session: Session, url: string): Promise<unknown> {
+  const res = await apiFetch(session, url);
+  if (!res.ok) {
+    const raw: unknown = await res.json().catch(() => null);
+    const code = errorCode(raw);
+    if (code === "age_locked") {
+      throw new OtobananaApiError(
+        res.status,
+        code,
+        "Otobanana account is age-locked: open otobanana.com, set birthday / confirm adult, then re-test the account",
+      );
+    }
+    throw new OtobananaApiError(
+      res.status,
+      code,
+      `Otobanana API ${res.status}: ${errorDetail(raw) || url}`,
+    );
   }
   return res.json();
 }
 
-async function resolveUserId(
-  token: string,
-  existing?: string,
-): Promise<string> {
-  if (existing) return existing;
-  const raw = await apiGet(token, `${API_BASE}/api/settings`);
-  const userId = userIdFromSettings(raw);
-  if (!userId) {
-    throw new Error("Otobanana settings response missing username (user id)");
-  }
-  return userId;
+async function fetchMe(
+  session: Session,
+): Promise<z.infer<typeof MeResponse> | null> {
+  if (!requireCookieSafe(session).trim()) return null;
+  const res = await apiFetch(session, `${API_BASE}/auth/me`);
+  if (res.status === 204) return null;
+  if (!res.ok) return null;
+  const raw: unknown = await res.json().catch(() => null);
+  const parsed = MeResponse.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
-/** Build user casts list URL; always pass is_adult (API defaults to non-adult). */
-export function authorCastsPageUrl(
-  uid: string,
-  limit: number,
-  offset: number,
-  isAdult: boolean,
-): string {
-  return `${API_BASE}/api/users/${encodeURIComponent(uid)}/casts?limit=${limit}&offset=${offset}&is_adult=${isAdult}`;
+function postToRef(raw: unknown): RemoteWorkRef | null {
+  const parsed = PostPayload.safeParse(raw);
+  if (!parsed.success) return null;
+  const post = parsed.data;
+  if (post.status && post.status !== "published") return null;
+  // Only voice posts are downloadable; liked lists can contain messages.
+  if (post.postType && post.postType !== "voice") return null;
+  return {
+    provider: "otobanana",
+    workId: post.id,
+    authorId: post.authorId ?? post.author?.id ?? post.voicePost?.authorId ?? null,
+    title: post.title ?? post.voicePost?.title ?? undefined,
+    authorName:
+      post.author?.name ??
+      post.author?.username ??
+      post.voicePost?.authorName ??
+      undefined,
+  };
 }
 
 /**
- * Ensure pagination next_page_url keeps the intended is_adult flag.
- * API-provided links sometimes omit it; bare URL defaults to non-adult.
+ * Parse a `/api/posts` or `/api/me/liked-posts` page.
+ * DRF `next` is a bare keyset cursor (pass it back as `?cursor=`), not a URL.
+ * The recommended feed uses the same field name with its own format.
  */
-export function withAuthorCastsIsAdult(
-  nextUrl: string,
-  isAdult: boolean,
-): string {
-  try {
-    const u = new URL(nextUrl, API_BASE);
-    u.searchParams.set("is_adult", String(isAdult));
-    return u.toString();
-  } catch {
-    // Relative or malformed: append / replace query conservatively
-    if (/[?&]is_adult=/i.test(nextUrl)) {
-      return nextUrl.replace(
-        /([?&]is_adult=)[^&]*/i,
-        `$1${isAdult}`,
+export function parsePostList(raw: unknown): {
+  refs: RemoteWorkRef[];
+  nextCursor: string | null;
+} {
+  const page = PostPage.safeParse(raw);
+  if (!page.success) return { refs: [], nextCursor: null };
+  const items = page.data.results ?? page.data.items ?? [];
+  const refs: RemoteWorkRef[] = [];
+  for (const item of items) {
+    const ref = postToRef(item);
+    if (ref) refs.push(ref);
+  }
+  return {
+    refs,
+    nextCursor:
+      page.data.next ?? page.data.nextCursor ?? page.data.next_cursor ?? null,
+  };
+}
+
+/** Add/replace the cursor query param on a list URL. */
+export function withCursor(url: string, cursor: string): string {
+  const u = new URL(url);
+  u.searchParams.set("cursor", cursor);
+  return u.toString();
+}
+
+function assertAdult(me: { birthdayRequired?: boolean | null; lockedUntil?: string | null }): void {
+  if (me.birthdayRequired) {
+    throw new Error(
+      "Otobanana account is age-locked (birthday not set): open otobanana.com, confirm adult, then re-test the account",
+    );
+  }
+  if (me.lockedUntil && Date.parse(me.lockedUntil) > Date.now()) {
+    throw new Error(
+      `Otobanana account is age-restricted until ${me.lockedUntil}`,
+    );
+  }
+}
+
+/** Parse a purchase list page (`/api/zeroto/otobanana/me/purchases`). */
+export function parsePurchaseList(raw: unknown): {
+  refs: RemoteWorkRef[];
+  nextCursor: string | null;
+} {
+  const page = PurchasePage.safeParse(raw);
+  if (!page.success) return { refs: [], nextCursor: null };
+  const refs: RemoteWorkRef[] = [];
+  for (const item of page.data.results ?? []) {
+    const parsed = PurchaseItem.safeParse(item);
+    if (!parsed.success) continue;
+    const row = parsed.data;
+    // `gone` = grace window over (deleted/withdrawn, no longer readable).
+    if (row.state === "gone") continue;
+    if (row.post_type && row.post_type !== "voice") continue;
+    refs.push({
+      provider: "otobanana",
+      workId: row.post_id,
+      authorId: row.author?.id ?? null,
+      title: row.title ?? undefined,
+      authorName: row.author?.name ?? row.author?.username ?? undefined,
+    });
+  }
+  return { refs, nextCursor: page.data.next ?? null };
+}
+
+function pickAudioUrl(post: Post): string | null {
+  // MP3 fallback first: it is directly downloadable; HLS is fMP4 and needs
+  // init-segment support we do not implement here.
+  return (
+    post.voice?.fallbackAudioUrl?.trim() ||
+    (post.voice?.audioUrl?.trim().toLowerCase().endsWith(".m3u8")
+      ? null
+      : post.voice?.audioUrl?.trim()) ||
+    null
+  );
+}
+
+export function parsePostMetadata(
+  raw: unknown,
+  workIdFallback: string,
+): WorkMetadata {
+  const post = PostPayload.parse(raw);
+  const workId = post.id || workIdFallback;
+  const voice = post.voice;
+  const audioUrl = pickAudioUrl(post);
+  if (!audioUrl) {
+    const price = post.sale?.price ?? post.voicePost?.price ?? null;
+    if (post.isLocked || post.visibility === "purchased") {
+      throw new Error(
+        `Otobanana post ${workId} is locked (paid content${price != null ? `, ${price} pt` : ""})`,
       );
     }
-    return `${nextUrl}${nextUrl.includes("?") ? "&" : "?"}is_adult=${isAdult}`;
+    throw new Error(`Otobanana post ${workId} missing audio URL`);
   }
+  const author = post.author;
+  return {
+    provider: "otobanana",
+    workId,
+    authorId: post.authorId ?? author?.id ?? post.voicePost?.authorId ?? null,
+    authorName:
+      author?.name ??
+      author?.username ??
+      post.voicePost?.authorName ??
+      undefined,
+    title: post.title ?? post.voicePost?.title ?? workId,
+    description: post.body ?? undefined,
+    durationSeconds: voice?.durationSeconds ?? post.voicePost?.durationSeconds ?? null,
+    audioUrl,
+    coverUrl:
+      voice?.thumbnailUrl?.trim() ||
+      post.voicePost?.coverImageUrl?.trim() ||
+      null,
+    sourceUrl: `${BASE}/voiceposts/${workId}`,
+    createdAt: post.publishedAt ?? post.createdAt ?? null,
+    extra: {
+      ...(post.visibility ? { visibility: post.visibility } : {}),
+      ...(post.sale?.price != null ? { price: post.sale.price } : {}),
+      ...(voice?.audioUrl ? { hlsUrl: voice.audioUrl } : {}),
+      ...(voice?.peaksUrl ? { peaksUrl: voice.peaksUrl } : {}),
+    },
+  };
+}
+
+const LoginBonusStatusPayload = z
+  .object({
+    date: z.string(),
+    claimed_today: z.boolean(),
+    claimed_days: z.array(z.number()).optional(),
+    week_points: z.number().optional(),
+    month_points: z.number().optional(),
+    phone: z
+      .object({
+        points: z.number().optional(),
+        verified: z.boolean().optional(),
+        claimed: z.boolean().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+const LoginBonusClaimPayload = z
+  .object({
+    kind: z.string().optional(),
+    points: z.number().optional(),
+    gacha_points: z.number().optional(),
+    jackpot: z.boolean().optional(),
+    week_points: z.number().optional(),
+    month_points: z.number().optional(),
+  })
+  .passthrough();
+
+export interface LoginBonusStatus {
+  date: string;
+  claimedToday: boolean;
+  claimedDays: number[];
+  weekPoints: number;
+  monthPoints: number;
+  phonePoints: number;
+  phoneVerified: boolean;
+}
+
+export type LoginBonusClaim =
+  | { claimed: false; alreadyClaimed: true }
+  | {
+      claimed: true;
+      points: number;
+      gachaPoints: number;
+      jackpot: boolean;
+      weekPoints: number;
+      monthPoints: number;
+    };
+
+/** Daily login bonus status (JST date; `claimedToday` is authoritative). */
+export async function fetchLoginBonus(session: Session): Promise<LoginBonusStatus> {
+  const raw = await apiGetJson(
+    session,
+    `${API_BASE}/zeroto/otobanana/login-bonus`,
+  );
+  const p = LoginBonusStatusPayload.parse(raw);
+  return {
+    date: p.date,
+    claimedToday: p.claimed_today,
+    claimedDays: p.claimed_days ?? [],
+    weekPoints: p.week_points ?? 0,
+    monthPoints: p.month_points ?? 0,
+    phonePoints: p.phone?.points ?? 0,
+    phoneVerified: p.phone?.verified ?? false,
+  };
+}
+
+/** Claim today's login bonus. 409 = already claimed (safe no-op). */
+export async function claimLoginBonus(session: Session): Promise<LoginBonusClaim> {
+  const res = await apiFetch(
+    session,
+    `${API_BASE}/zeroto/otobanana/login-bonus/claim`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    },
+  );
+  const raw: unknown = await res.json().catch(() => null);
+  if (res.status === 409) {
+    return { claimed: false, alreadyClaimed: true };
+  }
+  if (!res.ok) {
+    const code = errorCode(raw);
+    if (code === "age_locked") {
+      throw new OtobananaApiError(
+        res.status,
+        code,
+        "Otobanana account is age-locked: open otobanana.com, set birthday / confirm adult, then re-test the account",
+      );
+    }
+    throw new OtobananaApiError(
+      res.status,
+      code,
+      `Otobanana login bonus failed: HTTP ${res.status} ${errorDetail(raw)}`.trim(),
+    );
+  }
+  const p = LoginBonusClaimPayload.parse(raw);
+  return {
+    claimed: true,
+    points: p.points ?? p.gacha_points ?? 0,
+    gachaPoints: p.gacha_points ?? p.points ?? 0,
+    jackpot: p.jackpot ?? false,
+    weekPoints: p.week_points ?? 0,
+    monthPoints: p.month_points ?? 0,
+  };
+}
+
+/**
+ * Bought posts stay readable through the purchases endpoint even after the
+ * author deletes the post or withdraws (grace window from the unlock time).
+ * Response: { post: Post, state, available_until, unlocked_at }.
+ */
+async function fetchPurchasedPost(
+  session: Session,
+  workId: string,
+): Promise<unknown> {
+  const raw = await apiGetJson(
+    session,
+    `${API_BASE}/zeroto/otobanana/me/purchases/${encodeURIComponent(workId)}`,
+  );
+  if (raw && typeof raw === "object") {
+    const post = (raw as Record<string, unknown>).post;
+    if (post && typeof post === "object") return post;
+  }
+  return raw;
+}
+
+/** Read userId/username already cached on the session. */
+function rememberUser(session: Session, me: { id: string; username?: string | null }): void {
+  session.data.userId = me.id;
+  if (me.username) session.data.username = me.username;
 }
 
 export const otobananaProvider: Provider = {
   id: "otobanana",
 
   async login(auth: ProviderAuth): Promise<Session> {
+    if (auth.mode === "twitter") {
+      throw new Error("Otobanana does not support Twitter login");
+    }
     if (auth.mode === "cookie") {
-      const cookie = auth.cookieHeader?.trim();
-      if (!cookie) throw new Error("Cookie header required");
-      let accessToken: string | undefined;
-      if (cookie.startsWith("eyJ") || cookie.split(".").length === 3) {
-        accessToken = cookie;
-      } else {
-        const m = /(?:^|;\s*)accessToken=([^;]+)/i.exec(cookie);
-        if (m?.[1]) accessToken = decodeURIComponent(m[1]);
+      const cookieHeader = auth.cookieHeader?.trim();
+      if (!cookieHeader) throw new Error("Cookie header required");
+      const session: Session = {
+        provider: "otobanana",
+        data: { cookieHeader },
+      };
+      let me = await fetchMe(session);
+      if (!me) {
+        // Browser may have dropped the 15-min access cookie; refresh cookie
+        // alone is enough to mint a new pair.
+        try {
+          await refreshSession(session);
+          me = await fetchMe(session);
+        } catch {
+          me = null;
+        }
       }
-      if (!accessToken) {
+      if (!me) {
         throw new Error(
-          "Otobanana cookie mode expects JWT access token (paste token or accessToken=...)",
+          "Otobanana cookie session invalid (paste browser Cookie header from otobanana.com)",
         );
       }
-      const userId = await resolveUserId(accessToken);
-      return {
-        provider: "otobanana",
-        data: { accessToken, cookieHeader: cookie, userId },
-      };
+      assertAdult(me);
+      rememberUser(session, me);
+      return session;
     }
-
-    const email = auth.username?.trim();
+    const loginId = auth.username?.trim();
     const password = auth.password;
-    if (!email || !password) {
-      throw new Error("Email and password required");
+    if (!loginId || !password) {
+      throw new Error("Email/username and password required");
     }
 
-    // Real auth is on api.v2 (Nuxt public.apiBase). Main-domain /api/signin
-    // currently 302s to /error. Body keys are PascalCase: Email / Password.
-    let cookieHeader = "";
-    const res = await fetch(`${API_BASE}/api/signin`, {
+    const res = await fetch(`${API_BASE}/auth/login`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "User-Agent": DEFAULT_UA,
         Accept: "application/json",
-        Origin: AUTH_BASE,
-        Referer: `${AUTH_BASE}/general/auth/signin`,
+        Origin: BASE,
+        Referer: `${BASE}/auth/signin`,
       },
-      body: JSON.stringify({ Email: email, Password: password }),
+      body: JSON.stringify({ loginId, password }),
       redirect: "manual",
     });
-
-    cookieHeader = mergeCookieHeader(cookieHeader, getSetCookieHeaders(res));
-    const raw: unknown = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(signInErrorMessage(res.status, raw));
-    }
-    const token = extractAccessToken(raw);
-    if (!token) {
+    const setCookies = getSetCookieHeaders(res);
+    const cookieHeader = mergeCookieHeader(undefined, setCookies);
+    const raw: unknown = await res.json().catch(() => null);
+    // A 3xx is tolerated only if the Set-Cookie session actually works.
+    const redirected = res.status >= 300 && res.status < 400;
+    if (!res.ok && !redirected) {
+      const detail = errorDetail(raw);
       throw new Error(
-        "Otobanana login succeeded but no access token in response",
+        detail
+          ? `Otobanana login failed: HTTP ${res.status} — ${detail}`
+          : `Otobanana login failed: HTTP ${res.status}`,
       );
     }
-    const refreshToken = extractRefreshToken(raw);
-    const userId = await resolveUserId(token);
-    return {
+    const login = LoginResponse.safeParse(raw);
+    if (login.success && login.data.stepUpRequired) {
+      throw new Error(
+        "Otobanana login requires 2-step verification in the browser; log in there and paste the Cookie instead",
+      );
+    }
+    const session: Session = {
       provider: "otobanana",
-      data: {
-        accessToken: token,
-        cookieHeader,
-        userId,
-        ...(refreshToken ? { refreshToken } : {}),
-      },
+      data: { cookieHeader },
     };
+    noteAccessExpiry(session, setCookies);
+    const me = await fetchMe(session);
+    if (!me) {
+      throw new Error(
+        "Otobanana login succeeded but the session cookie was not accepted",
+      );
+    }
+    assertAdult(me);
+    rememberUser(session, me);
+    return session;
   },
 
   async isSessionValid(session: Session): Promise<boolean> {
-    const { accessToken } = sessionData(session);
-    if (!accessToken) return false;
+    if (!requireCookieSafe(session).trim()) return false;
     try {
-      // /api/casts/likes intermittently 500s even with a fresh token; settings
-      // is a stable authenticated probe used by the official web client.
-      await apiGet(accessToken, `${API_BASE}/api/settings`);
+      let me = await fetchMe(session);
+      if (!me) {
+        await refreshSession(session);
+        me = await fetchMe(session);
+      }
+      if (!me) return false;
+      rememberUser(session, me);
+      // Age-locked accounts can still log in; content endpoints will say why.
       return true;
     } catch {
       return false;
@@ -379,33 +763,38 @@ export const otobananaProvider: Provider = {
   },
 
   async *listFavorites(session: Session): AsyncIterable<RemoteWorkRef> {
-    const { accessToken, userId: cachedUserId } = sessionData(session);
-    if (!accessToken) throw new Error("Missing Otobanana access token");
-
-    const userId = await resolveUserId(accessToken, cachedUserId);
+    requireCookie(session);
     const seen = new Set<string>();
-    let url: string | null = `${API_BASE}/api/users/${userId}/likes`;
-    let guard = 0;
-
-    while (url && guard < 200) {
-      guard += 1;
-      const raw = await apiGet(accessToken, url);
-      const page = LikesPage.parse(raw);
-      const items = page.data ?? page.results ?? [];
-      if (!Array.isArray(items) || items.length === 0) break;
-
-      let newCount = 0;
-      for (const item of items) {
-        const ref = likeItemToRef(item);
-        if (!ref || seen.has(ref.workId)) continue;
+    const base = `${API_BASE}/me/liked-posts?pageSize=100`;
+    let url: string | null = base;
+    for (let guard = 0; url && guard < 200; guard += 1) {
+      const raw = await apiGetJson(session, url);
+      const page = parsePostList(raw);
+      if (page.refs.length === 0) break;
+      for (const ref of page.refs) {
+        if (seen.has(ref.workId)) continue;
         seen.add(ref.workId);
-        newCount += 1;
         yield ref;
       }
+      url = page.nextCursor ? withCursor(base, page.nextCursor) : null;
+    }
+  },
 
-      const next = page.next_page_url ?? page.next ?? null;
-      if (!next || newCount === 0) break;
-      url = next;
+  async *listPurchases(session: Session): AsyncIterable<RemoteWorkRef> {
+    requireCookie(session);
+    const seen = new Set<string>();
+    const base = `${API_BASE}/zeroto/otobanana/me/purchases?pageSize=100`;
+    let url: string | null = base;
+    for (let guard = 0; url && guard < 200; guard += 1) {
+      const raw = await apiGetJson(session, url);
+      const page = parsePurchaseList(raw);
+      if (page.refs.length === 0) break;
+      for (const ref of page.refs) {
+        if (seen.has(ref.workId)) continue;
+        seen.add(ref.workId);
+        yield ref;
+      }
+      url = page.nextCursor ? withCursor(base, page.nextCursor) : null;
     }
   },
 
@@ -413,85 +802,67 @@ export const otobananaProvider: Provider = {
     session: Session,
     authorId: string,
   ): AsyncIterable<RemoteWorkRef> {
-    const { accessToken } = sessionData(session);
-    if (!accessToken) throw new Error("Missing Otobanana access token");
-    const uid = authorId.trim();
-    if (!uid) throw new Error("Otobanana authorId required");
+    // Public endpoint: works without a cookie, but uses it when present.
+    const author = authorId.trim();
+    if (!author) throw new Error("Otobanana authorId required");
 
     const seen = new Set<string>();
-    // API defaults to non-adult when is_adult is omitted — R18 creators then
-    // return empty data[]. Fetch both adult flags and dedupe by workId.
-    const PAGE = 50;
-    const adultFlags = [false, true] as const;
-
-    for (const isAdult of adultFlags) {
-      let offset = 0;
-      let url: string | null = authorCastsPageUrl(uid, PAGE, 0, isAdult);
-      let guard = 0;
-
-      while (url && guard < 200) {
-        guard += 1;
-        const raw = await apiGet(accessToken, url);
-        // Loose page shape: data[] may be Cast or like-list items.
-        const pageObj =
-          raw && typeof raw === "object"
-            ? (raw as Record<string, unknown>)
-            : {};
-        const nextUrl =
-          (typeof pageObj.next_page_url === "string"
-            ? pageObj.next_page_url
-            : null) ??
-          (typeof pageObj.next === "string" ? pageObj.next : null);
-        const rawItems: unknown[] = Array.isArray(pageObj.casts)
-          ? pageObj.casts
-          : Array.isArray(pageObj.data)
-            ? pageObj.data
-            : Array.isArray(pageObj.results)
-              ? pageObj.results
-              : [];
-
-        if (rawItems.length === 0) break;
-
-        let newCount = 0;
-        for (const item of rawItems) {
-          let ref: RemoteWorkRef | null = null;
-          const castParsed = CastPayload.safeParse(item);
-          if (castParsed.success) {
-            ref = castToRef(castParsed.data);
-          }
-          if (!ref) {
-            const likeParsed = LikeListItem.safeParse(item);
-            if (likeParsed.success) ref = likeItemToRef(likeParsed.data);
-          }
-          if (!ref || seen.has(ref.workId)) continue;
-          if (!ref.authorId) {
-            ref = { ...ref, authorId: uid };
-          }
-          seen.add(ref.workId);
-          newCount += 1;
-          yield ref;
-        }
-
-        if (nextUrl) {
-          if (newCount === 0) break;
-          // Keep is_adult on API next_page_url (may omit the param).
-          url = withAuthorCastsIsAdult(nextUrl, isAdult);
-          continue;
-        }
-
-        if (rawItems.length < PAGE || newCount === 0) break;
-        offset += PAGE;
-        url = authorCastsPageUrl(uid, PAGE, offset, isAdult);
+    const base =
+      `${API_BASE}/posts?pageSize=100&postType=voice&author=` +
+      encodeURIComponent(author);
+    let url: string | null = base;
+    for (let guard = 0; url && guard < 200; guard += 1) {
+      const raw = await apiGetJson(session, url);
+      const page = parsePostList(raw);
+      if (page.refs.length === 0) break;
+      for (const ref of page.refs) {
+        if (seen.has(ref.workId)) continue;
+        seen.add(ref.workId);
+        yield ref.authorId ? ref : { ...ref, authorId: author };
       }
+      url = page.nextCursor ? withCursor(base, page.nextCursor) : null;
     }
   },
 
   async getWork(session: Session, workId: string): Promise<WorkMetadata> {
-    const { accessToken } = sessionData(session);
-    if (!accessToken) throw new Error("Missing Otobanana access token");
-    const raw = await apiGet(accessToken, `${API_BASE}/api/casts/${workId}`);
-    const cast = CastPayload.parse(raw);
-    return castToMeta(cast, workId);
+    const id = encodeURIComponent(workId);
+    const sessionCookie = hasSessionCookie(session);
+    let raw: unknown;
+    try {
+      raw = await apiGetJson(session, `${API_BASE}/posts/${id}`);
+    } catch (err) {
+      // Deleted/withdrawn posts 404; a purchase keeps them readable for 7 days.
+      if (
+        sessionCookie &&
+        err instanceof OtobananaApiError &&
+        err.status === 404
+      ) {
+        try {
+          const purchased = await fetchPurchasedPost(session, workId);
+          return parsePostMetadata(purchased, workId);
+        } catch {
+          throw err;
+        }
+      }
+      throw err;
+    }
+    try {
+      return parsePostMetadata(raw, workId);
+    } catch (err) {
+      if (
+        sessionCookie &&
+        err instanceof Error &&
+        /is locked/.test(err.message)
+      ) {
+        try {
+          const purchased = await fetchPurchasedPost(session, workId);
+          return parsePostMetadata(purchased, workId);
+        } catch {
+          throw err;
+        }
+      }
+      throw err;
+    }
   },
 
   async download(
@@ -500,9 +871,9 @@ export const otobananaProvider: Provider = {
     cacheDir: string,
     onProgress?: (p: DownloadProgress) => void,
   ): Promise<DownloadResult> {
-    const { accessToken } = sessionData(session);
+    const cookie = requireCookieSafe(session);
     const headers: Record<string, string> = {};
-    if (accessToken) headers.Authorization = accessToken;
+    if (cookie) headers.Cookie = cookie;
 
     const audioTmp = path.join(cacheDir, "audio.download");
     const audio = await fetchToFile({
@@ -542,3 +913,7 @@ export const otobananaProvider: Provider = {
     };
   },
 };
+
+// Keeps a tiny pause between paged list requests; the new API tolerates
+// bursts but the site still rate-limits aggressive crawls.
+export const OTOBANANA_REQUEST_GAP_MS = MIN_REQUEST_GAP_MS;

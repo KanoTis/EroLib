@@ -13,6 +13,8 @@ export interface Provider {
   login(auth: ProviderAuth): Promise<Session>;
   isSessionValid(session: Session): Promise<boolean>;
   listFavorites(session: Session): AsyncIterable<RemoteWorkRef>;
+  /** Optional: works bought/unlocked on the provider (backup even if unliked). */
+  listPurchases?(session: Session): AsyncIterable<RemoteWorkRef>;
   /**
    * Yield works for one author. `authorId` is provider-native
    * (otobanana UUID, koekoe author search name, erovoice slug).

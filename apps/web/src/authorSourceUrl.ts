@@ -10,7 +10,7 @@ export function authorSourceUrl(
 
   switch (provider) {
     case "otobanana":
-      return `https://otobanana.com/general/user/${encodeURIComponent(id)}`;
+      return `https://otobanana.com/users/${encodeURIComponent(id)}`;
     case "koekoe": {
       // Site returns empty results when `word` is a full trip/nan identity.
       const base =

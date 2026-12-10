@@ -2,6 +2,29 @@
 
 > 分析日期: 2026-07-11
 > 网站: https://otobanana.com/
+> **2026-12 站点重建：下方 2.x/4.x 的 `api.v2` + Laravel/JWT + `Email/Password` 已全部失效，以本节为准。**
+
+## 0. 2026-12 重建后的现状（现行实现）
+
+- 后端换成 FastAPI（`server: uvicorn`），所有 API 与页面同域：`https://otobanana.com/api/...`。
+  - `api.v2.otobanana.com` 全站 404；`api.otobanana.com` 仅 BFF 可用（403 `This API is only for the BFF`）。
+- 认证仍是 **Cookie 会话**，但内部是双 token：
+  - `access_token`（EdDSA JWT，Max-Age 900s）+ `refresh_token`（30 天、每次刷新轮换）+ `device_id`（400 天）。
+  - 登录：`POST /api/auth/login`，JSON `{"loginId": "<email 或用户名>", "password": "..."}`（注意是 `loginId`，旧 `Email` 字段会 400）。
+  - 刷新：`POST /api/auth/refresh`（body `{}`，带 Cookie）→ 新 access + 新 refresh；即使同时带过期 access 也能刷新。
+  - 会话探测：`GET /api/auth/me`（已登录 200 + user；未登录 **204**；access 无效时 204 且不自动 fallback）。
+  - 需要 2FA 时登录响应含 `stepUpRequired`，服务端无法自动完成，只能粘贴浏览器 Cookie。
+  - EroLib 实现：会话里记录 `accessTokenExpiresAt`，到期前 60s 主动刷新；401 `invalid_access_token` 时刷新重试一次。
+- 作品（voicepost）：
+  - 详情 `GET /api/posts/{id}`：`isLocked`、`sale.price`、`voice.audioUrl`（HLS m3u8）、`voice.fallbackAudioUrl`（签名 mp3，可直接下载）。
+  - 收藏 `GET /api/me/liked-posts?pageSize=100&cursor=`。
+  - 作者作品 `GET /api/posts?author={uuid}&postType=voice&pageSize=100&cursor=`。
+  - 分页是 DRF keyset：响应 `{results,next,previous}`，**`next` 是裸 base64 游标**（不是 URL），回传为 `?cursor=`；`pageSize` 上限 100，`limit/page/per_page` 无效。
+  - 已购列表 `GET /api/zeroto/otobanana/me/purchases`；已购详情 `GET /api/zeroto/otobanana/me/purchases/{id}` 返回 `{post,...}` 并重新签发音频。作者删帖/退会后，已解锁内容从解锁起 **7 天**内仍可读（state=grace），之后 gone。
+  - 页面 `https://otobanana.com/voiceposts/{id}`；旧 `/general/cast/{id}` 现在 302 到 `/voiceposts` 首页（丢 id）。
+- PT 点数付费内容：`visibility: "purchased"` + `isLocked: true` 时服务端不返回 `fallbackAudioUrl`/`peaksUrl`。没有绕过路径；但若作者设置 `sale.previewSeconds > 0`（15/30/60），非买家拿到的 `voice.audioUrl` 是仅含前 N 秒分片的试听 HLS 播放列表（可匿名播放/下载这部分），付费音频本体仍封。购买后（`POST /api/posts/{id}/purchase`）同一接口才会返回完整地址。
+- 直播：`GET /api/livestreams?status=live&sort=new`、`tier=following`、`streamerId=`；新版为 Cloudflare Realtime SFU + WebRTC/Opus（`/api/rtc/...`），旧的 `api.v2` + IVS 链路已不可用。`apps/live-record` 已改为 SFU 收听流程，但需要出口能到达 SFU/TURN（本机 ICE 失败，浏览器路径可连）。
+- 用户：`GET /api/users/{uuid}`；用户搜索 `GET /api/streamers?keyword=`；关注列表 `GET /api/users/{uuid}/following?cursor=`。
 
 ---
 

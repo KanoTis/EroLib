@@ -192,6 +192,17 @@ export function createJobRunner(
             markedNotFavorite += 1;
           }
         }
+
+        // Purchases are a separate ownership list; keep them out of favorites
+        // (fromFavorites=false) but still back them up. Deleted/withdrawn
+        // posts remain readable for the provider's grace window.
+        if (provider.listPurchases) {
+          for await (const ref of provider.listPurchases(session)) {
+            const r = await upsertWorkFromRef(providerId, ref, false);
+            if (r.discovered) discovered += 1;
+            if (r.enqueued) enqueued += 1;
+          }
+        }
       }
 
       // --- Author subscriptions (sync_works); independent of favoriteSyncEnabled ---

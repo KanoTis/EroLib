@@ -187,26 +187,26 @@ async function tryDownloadOtobananaAvatar(opts: {
   mediaRoot: string;
   authorId: string;
   authorsRowId: number;
-  getToken: () => Promise<string | null>;
+  getCookie: () => Promise<string | null>;
 }): Promise<{
   avatarPath: string | null;
   displayName: string | null;
   username: string | null;
 }> {
-  let token: string | null = null;
+  let cookie: string | null = null;
   try {
-    token = await opts.getToken();
+    cookie = await opts.getCookie();
   } catch {
-    token = null;
+    cookie = null;
   }
 
   let profile;
   try {
     if (looksLikeUuid(opts.authorId)) {
-      profile = await fetchUserProfile(opts.authorId, token);
+      profile = await fetchUserProfile(opts.authorId, cookie);
     } else {
-      const resolved = await resolveAuthorByInput(opts.authorId, token);
-      profile = await fetchUserProfile(resolved.authorId, token);
+      const resolved = await resolveAuthorByInput(opts.authorId, cookie);
+      profile = await fetchUserProfile(resolved.authorId, cookie);
     }
   } catch {
     return { avatarPath: null, displayName: null, username: null };
@@ -328,11 +328,11 @@ export async function getAuthorPublic(opts: {
             mediaRoot,
             authorId,
             authorsRowId: authorsRow.id,
-            getToken: async () => {
+            getCookie: async () => {
               if (!opts.ensureOtobananaSession) return null;
               try {
                 const session = await opts.ensureOtobananaSession();
-                return sessionData(session).accessToken ?? null;
+                return sessionData(session).cookieHeader ?? null;
               } catch {
                 return null;
               }

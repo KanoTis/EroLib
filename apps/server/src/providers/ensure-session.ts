@@ -14,7 +14,7 @@ import { nowSql } from "../lib/utils.js";
 import { getProvider } from "./index.js";
 
 interface CredentialPayload {
-  mode: "password" | "cookie";
+  mode: "password" | "cookie" | "twitter";
   username?: string;
   password?: string;
   cookieHeader?: string;
@@ -29,6 +29,8 @@ export function isCredentialAuthError(message: string): boolean {
   if (!m) return false;
   // Transient provider/network failures should still re-attempt login later.
   if (/HTTP 5\d\d\b/i.test(m)) return false;
+  // Stale endpoint (site rebuild moved the auth API) is not a bad password.
+  if (/HTTP 404\b/i.test(m)) return false;
   if (/\b(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed)\b/i.test(m)) {
     return false;
   }
@@ -47,10 +49,13 @@ export function isCredentialAuthError(message: string): boolean {
     /请填写 .*用户名和密码/i.test(m) ||
     /请粘贴 .*Cookie/i.test(m) ||
     /expects JWT access token/i.test(m) ||
+    /cookie (?:expired|invalid)|missing (?:auth_token|ct0)|authorize form not found/i.test(m) ||
+    /requires 2-step verification/i.test(m) ||
+    /age-locked|age_locked|age-restricted/i.test(m) ||
+    /session cookie was not accepted/i.test(m) ||
+    /X \(Twitter\) cookie required/i.test(m) ||
     /Failed to decrypt provider credentials/i.test(m) ||
     /Invalid credential blob/i.test(m) ||
-    /HTTP 401\b/i.test(m) ||
-    /HTTP 403\b/i.test(m) ||
     /凭证无效/i.test(m)
   );
 }

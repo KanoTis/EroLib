@@ -10,6 +10,7 @@ Self-hosted with Docker: sync favorites from **Otobanana / Koe-koe / Erovoice** 
 |------|------|
 | Providers | Configure accounts for the three sites (password or Cookie); credentials stored AES-encrypted |
 | Sync | Scheduled / manual pull of favorites, then enqueue downloads |
+| Bonus | Otobanana daily login bonus claimed automatically (checked every 30 min, JST day) |
 | Library | Local work list (paginated), detail, cover art, and audio playback; metadata refresh supported |
 | Download jobs | Inspect queue status; retry failures from work detail |
 | Live | Otobanana following live, history streamers, subscription recording, playback |

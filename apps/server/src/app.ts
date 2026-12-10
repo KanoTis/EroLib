@@ -98,7 +98,7 @@ const ProviderBody = z.object({
   provider: z.enum(["otobanana", "koekoe", "erovoice"]),
   enabled: z.boolean().optional(), // legacy; no longer gates business logic
   favoriteSyncEnabled: z.boolean().optional(),
-  authMode: z.enum(["password", "cookie"]),
+  authMode: z.enum(["password", "cookie", "twitter"]),
   username: z.string().optional(),
   password: z.string().optional(),
   cookieHeader: z.string().optional(),
@@ -107,7 +107,7 @@ const ProviderBody = z.object({
 const ProviderPatch = z.object({
   enabled: z.boolean().optional(), // legacy no-op for business; may still write column
   favoriteSyncEnabled: z.boolean().optional(),
-  authMode: z.enum(["password", "cookie"]).optional(),
+  authMode: z.enum(["password", "cookie", "twitter"]).optional(),
   username: z.string().optional(),
   password: z.string().optional(),
   cookieHeader: z.string().optional(),
@@ -186,14 +186,21 @@ function parseMetaJson(metaJson: string | null): Record<string, unknown> | null 
 
 function sourceUrlFromMeta(metaJson: string | null, provider: ProviderId, workId: string): string | null {
   const parsed = parseMetaJson(metaJson);
-  if (parsed && typeof parsed.sourceUrl === "string" && parsed.sourceUrl) {
-    return parsed.sourceUrl;
+  let stored =
+    parsed && typeof parsed.sourceUrl === "string" ? parsed.sourceUrl : "";
+  // Old otobanana URLs (`/general/cast/{id}`) now redirect to a generic list.
+  if (provider === "otobanana" && stored) {
+    const legacy = /otobanana\.com\/general\/cast\/([^/?#]+)/i.exec(stored);
+    stored = legacy?.[1]
+      ? `https://otobanana.com/voiceposts/${legacy[1]}`
+      : stored;
   }
+  if (stored) return stored;
   if (provider === "koekoe") {
     return `https://koe-koe.com/detail.php?n=${encodeURIComponent(workId)}`;
   }
   if (provider === "otobanana") {
-    return `https://otobanana.com/general/cast/${encodeURIComponent(workId)}`;
+    return `https://otobanana.com/voiceposts/${encodeURIComponent(workId)}`;
   }
   return null;
 }
@@ -457,6 +464,9 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     }
     if (data.authMode === "cookie" && !data.cookieHeader) {
       return c.json({ error: "cookieHeader required" }, 400);
+    }
+    if (data.authMode === "twitter" && !data.cookieHeader) {
+      return c.json({ error: "X cookie required" }, 400);
     }
     const verified = await verifyProviderCredentials(data.provider, {
       mode: payload.mode,
@@ -1068,14 +1078,14 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       let hits: AuthorSearchHit[] = [];
 
       if (provider === "otobanana") {
-        let token: string | null = null;
+        let cookie: string | null = null;
         try {
           const session = await ensureOtobananaSession();
-          token = sessionData(session).accessToken ?? null;
+          cookie = sessionData(session).cookieHeader ?? null;
         } catch {
           // public search allowed
         }
-        const rows = await searchOtobananaAuthors(q, token, { limit: 20 });
+        const rows = await searchOtobananaAuthors(q, cookie, { limit: 20 });
         hits = rows.map((r) => ({
           provider,
           authorId: r.authorId,
@@ -1244,14 +1254,14 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
             ? parsed.data.displayName.trim() || null
             : username;
       } else if (provider === "otobanana") {
-        let token: string | null = null;
+        let cookie: string | null = null;
         try {
           const session = await ensureOtobananaSession();
-          token = sessionData(session).accessToken ?? null;
+          cookie = sessionData(session).cookieHeader ?? null;
         } catch {
           // anonymous resolve is fine for public search/onair
         }
-        const author = await resolveAuthorByInput(parsed.data.input!, token);
+        const author = await resolveAuthorByInput(parsed.data.input!, cookie);
         authorId = author.authorId;
         username = author.username;
         displayName = author.displayName;
@@ -1331,15 +1341,15 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
           r.skipped = "未配置账号";
         } else {
           const session = await ensureProviderSession(db, config, account);
-          const token = sessionData(session).accessToken;
-          if (!token) {
+          const cookie = sessionData(session).cookieHeader;
+          if (!cookie) {
             r.skipped = "无有效会话";
           } else {
             const selfId = await resolveSelfAuthorId(
-              token,
+              cookie,
               sessionData(session).userId,
             );
-            const followees = await listFolloweeAuthors(token, selfId, {
+            const followees = await listFolloweeAuthors(cookie, selfId, {
               maxPages: 50,
             });
             r.fetched = followees.length;
@@ -1552,11 +1562,11 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.get("/api/live/followees", async (c) => {
     try {
       const session = await ensureOtobananaSession();
-      const token = sessionData(session).accessToken;
-      if (!token) {
-        return c.json({ error: "Otobanana session missing access token" }, 400);
+      const cookie = sessionData(session).cookieHeader;
+      if (!cookie) {
+        return c.json({ error: "Otobanana session missing cookie" }, 400);
       }
-      const rooms = await listFolloweeLivestreams(token);
+      const rooms = await listFolloweeLivestreams(cookie);
       const subs = await db
         .select({ authorId: liveSubscriptions.authorId })
         .from(liveSubscriptions)
