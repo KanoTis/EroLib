@@ -50,20 +50,24 @@ export function PlayerExpandedContent({
     const panel = rootRef.current?.parentElement;
     const handle = handleRef.current;
     const controls = controlsRef.current;
-    if (isLarge || !panel || !handle || !controls) return undefined;
-    const max = parseFloat(getComputedStyle(panel).maxHeight);
+    if (!panel || !handle || !controls) return undefined;
+    // Mobile: the sheet is a fixed 100dvh (minus the root's safe-area padding); desktop: the panel's max-height.
+    const max = isLarge ? panel.clientHeight : parseFloat(getComputedStyle(panel).maxHeight);
     if (!Number.isFinite(max)) return undefined;
-    const borders = panel.offsetHeight - panel.clientHeight;
+    const root = getComputedStyle(rootRef.current!);
+    const rootPad = isLarge ? parseFloat(root.paddingTop) + parseFloat(root.paddingBottom) : 0;
+    const borders = panel.offsetHeight - panel.clientHeight + rootPad;
     // The controls' bottom padding shrinks once the queue is open; account for it before it happens.
     const padNow = parseFloat(getComputedStyle(controls).paddingBottom);
     const padQueue = parseFloat(theme.spacing(1.5));
     const controlsH = queueOpen ? controls.offsetHeight : controls.offsetHeight - padNow + padQueue;
-    return Math.max(0, max - borders - handle.offsetHeight - controlsH);
+    // floor: a sub-pixel overshoot would make the sheet itself scroll.
+    return Math.max(0, Math.floor(max - borders - handle.offsetHeight - controlsH));
   };
 
   // The panel's max-height follows the viewport, so keep the cap in step while the queue is open.
   useEffect(() => {
-    if (!showQueue || isLarge) return;
+    if (!showQueue) return;
     const onResize = () => setQueueRoom(measureQueueRoom(true));
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
@@ -153,6 +157,8 @@ export function PlayerExpandedContent({
                 borderRadius: "4px",
                 overflow: "hidden",
                 boxShadow: colors.coverShadow,
+                // ponytail: 480px ~ everything except the cover; an error banner adds height and the sheet then scrolls.
+                ...(isLarge && { width: "min(100%, max(120px, calc(100dvh - 480px)))", mx: "auto" }),
               }}
             >
               <CoverImage
@@ -293,7 +299,7 @@ export function PlayerExpandedContent({
             "& .MuiCollapse-wrapperInner": { display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0 },
           }}
         >
-          <PlayerQueueList maxHeight={isLarge ? "45dvh" : undefined} />
+          <PlayerQueueList />
         </Collapse>
       </Box>
     </Box>
