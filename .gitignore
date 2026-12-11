@@ -22,3 +22,6 @@ coverage
 .tmp/
 .tmp-*/
 **/.tmp-research/
+
+# local research notes
+docs/
