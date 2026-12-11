@@ -11,6 +11,7 @@ import {
   CircularProgress,
   Table, TableHead, TableRow, TableCell, TableBody,
   Select, MenuItem, FormControl, InputLabel,
+  Switch, FormControlLabel,
 } from "@mui/material";
 import { Cached, Sync } from "@mui/icons-material";
 import type { AuthMode, ProviderAccountPublic, ProviderId, SettingsPublic } from "@erolib/shared";
@@ -24,6 +25,7 @@ export function SettingsPage() {
   const [msg, setMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savingRecentDays, setSavingRecentDays] = useState(false);
+  const [savingDailyBonus, setSavingDailyBonus] = useState(false);
   const [historySyncing, setHistorySyncing] = useState(false);
   const [historyMeta, setHistoryMeta] = useState<{ syncedAt: string | null; lastError: string | null; syncing: boolean } | null>(null);
   const [metaRefreshing, setMetaRefreshing] = useState(false);
@@ -124,6 +126,37 @@ export function SettingsPage() {
               }}>
               {savingRecentDays && <CircularProgress size={16} sx={{ mr: 1 }} />}保存
             </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {settings && (
+        <Card sx={{ mb: 2 }}>
+          <CardContent>
+            <Typography variant="h6" gutterBottom>每日签到</Typography>
+            <Typography variant="body2" color="text.disabled" sx={{ mb: 1 }}>
+              自动领取 Otobanana 每日登录奖励；每 30 分钟检查一次，当天已领取则跳过。
+            </Typography>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={settings.dailyBonusEnabled}
+                  disabled={savingDailyBonus}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setSavingDailyBonus(true); setError(null); setMsg(null);
+                    void api.updateSettings({ dailyBonusEnabled: enabled })
+                      .then(() => {
+                        setSettings((s) => (s ? { ...s, dailyBonusEnabled: enabled } : s));
+                        setMsg(enabled ? "已开启每日签到" : "已关闭每日签到");
+                      })
+                      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setSavingDailyBonus(false));
+                  }}
+                />
+              }
+              label={settings.dailyBonusEnabled ? "已开启" : "已关闭"}
+            />
           </CardContent>
         </Card>
       )}

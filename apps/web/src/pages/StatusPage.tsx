@@ -102,9 +102,19 @@ export function StatusPage() {
     finally { setBusy(false); }
   }
 
+  async function onRetryJob(job: DownloadJobPublic): Promise<void> {
+    setBusy(true); setError(null);
+    try { await api.retryWork(job.provider, job.workId); await loadAll(); setMsg("已重新入队下载"); }
+    catch (e: unknown) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  }
+
   const runningDownloads = jobs.filter((j) => j.state === "running");
   const queuedDownloads = jobs.filter((j) => j.state === "queued");
-  const failedDownloads = jobs.filter((j) => j.state === "failed");
+  // Manual retry adds a new job; hide failed rows already superseded by a newer job of the same work.
+  const latestJobIdByWork = new Map<number, number>();
+  for (const j of jobs) latestJobIdByWork.set(j.workDbId, Math.max(latestJobIdByWork.get(j.workDbId) ?? 0, j.id));
+  const failedDownloads = jobs.filter((j) => j.state === "failed" && latestJobIdByWork.get(j.workDbId) === j.id);
 
   const runningLive = liveJobs.filter((j) => j.state === "recording" || j.state === "pending_media");
   const queuedLive = liveJobs.filter((j) => j.state === "discovered" || j.state === "blocked");
@@ -213,7 +223,12 @@ export function StatusPage() {
                       {failedDownloads.map((j) => (
                         <Box key={j.id} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                           <Chip label="失败" size="small" color="error" />
-                          <RowLabel primary={`[${j.provider}] ${j.title ?? j.workId}`} secondary={j.error ?? undefined} />
+                          <Box sx={{ flex: 1, minWidth: 0 }}>
+                            <RowLabel primary={`[${j.provider}] ${j.title ?? j.workId}`} secondary={j.error ?? undefined} />
+                          </Box>
+                          <Button size="small" variant="outlined" disabled={busy} startIcon={<Refresh />} onClick={() => { void onRetryJob(j); }}>
+                            重试
+                          </Button>
                         </Box>
                       ))}
                     </Box>

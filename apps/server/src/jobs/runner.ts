@@ -31,6 +31,15 @@ import {
 import { nowSql } from "../lib/utils.js";
 import { fetchToFile } from "../providers/download-utils.js";
 
+/** Automatic retries after the first failed run (total runs = 1 + this). */
+const MAX_AUTO_RETRIES = 3;
+const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000];
+
+/** Paid Otobanana posts need pt to unlock; retrying cannot fix them. */
+function isNonRetryableError(message: string): boolean {
+  return /is locked \(paid content/.test(message);
+}
+
 export interface JobRunner {
   start(): void;
   stop(): void;
@@ -481,6 +490,34 @@ export function createJobRunner(
       await cleanupCacheJob(config.cacheDir, jobId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // job.attempts is the count before this run, i.e. retries already used.
+      const retriesUsed = job.attempts;
+      if (
+        !stopped &&
+        !isNonRetryableError(message) &&
+        retriesUsed < MAX_AUTO_RETRIES
+      ) {
+        const delayMs = RETRY_BACKOFF_MS[retriesUsed] ?? 30_000;
+        await db
+          .update(downloadJobs)
+          .set({
+            error: `${message} (自动重试 ${retriesUsed + 1}/${MAX_AUTO_RETRIES},${delayMs / 1000}s 后)`,
+            updatedAt: nowSql(),
+          })
+          .where(eq(downloadJobs.id, jobId));
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        // Job stays "running" if we stop mid-wait; recoverOnStart re-queues it.
+        if (stopped) return;
+        await db
+          .update(downloadJobs)
+          .set({ state: "queued", updatedAt: nowSql() })
+          .where(eq(downloadJobs.id, jobId));
+        await db
+          .update(works)
+          .set({ status: "queued" satisfies WorkStatus, updatedAt: nowSql() })
+          .where(eq(works.id, work.id));
+        return;
+      }
       await db
         .update(downloadJobs)
         .set({

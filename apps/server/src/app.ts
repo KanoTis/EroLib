@@ -389,6 +389,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
         map.get("syncIntervalHours") ?? config.syncIntervalHours,
       ),
       recentDays: Number(map.get("recentDays") ?? 7),
+      dailyBonusEnabled: map.get("dailyBonusEnabled") !== "0",
       dataDir: config.dataDir,
       mediaDir: config.mediaDir,
       cacheDir: config.cacheDir,
@@ -404,6 +405,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       .object({
         syncIntervalHours: z.number().int().min(1).max(168).optional(),
         recentDays: z.number().int().min(0).max(365).optional(),
+        dailyBonusEnabled: z.boolean().optional(),
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: "Invalid body" }, 400);
@@ -419,6 +421,16 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
           set: { value: String(parsed.data.syncIntervalHours) },
         });
       config.syncIntervalHours = parsed.data.syncIntervalHours;
+    }
+    if (parsed.data.dailyBonusEnabled !== undefined) {
+      const value = parsed.data.dailyBonusEnabled ? "1" : "0";
+      await db
+        .insert(settings)
+        .values({ key: "dailyBonusEnabled", value })
+        .onConflictDoUpdate({
+          target: settings.key,
+          set: { value },
+        });
     }
     if (parsed.data.recentDays !== undefined) {
       await db
@@ -784,6 +796,17 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       .where(and(eq(works.provider, provider), eq(works.workId, workId)))
       .limit(1);
     if (!row) return c.json({ error: "Not found" }, 404);
+    const [open] = await db
+      .select({ id: downloadJobs.id })
+      .from(downloadJobs)
+      .where(
+        and(
+          eq(downloadJobs.workDbId, row.id),
+          or(eq(downloadJobs.state, "queued"), eq(downloadJobs.state, "running")),
+        ),
+      )
+      .limit(1);
+    if (open) return c.json({ ok: true });
     await db.insert(downloadJobs).values({
       workDbId: row.id,
       state: "queued",

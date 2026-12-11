@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { AppConfig } from "../config.js";
 import type { AppDatabase } from "../db/client.js";
-import { providerAccounts } from "../db/schema.js";
+import { providerAccounts, settings } from "../db/schema.js";
 import { ensureProviderSession } from "../providers/ensure-session.js";
 import {
   claimLoginBonus,
@@ -31,7 +31,18 @@ export function createDailyBonusJob(
   let inFlight: Promise<void> | null = null;
   let lastError = "";
 
+  /** Toggled from the settings page; absent row means enabled. */
+  async function isEnabled(): Promise<boolean> {
+    const [row] = await db
+      .select()
+      .from(settings)
+      .where(eq(settings.key, "dailyBonusEnabled"))
+      .limit(1);
+    return row?.value !== "0";
+  }
+
   async function tick(): Promise<void> {
+    if (!(await isEnabled())) return;
     const [account] = await db
       .select()
       .from(providerAccounts)
