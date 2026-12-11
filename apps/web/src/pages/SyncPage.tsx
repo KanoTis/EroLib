@@ -35,7 +35,6 @@ export function SyncPage() {
     try {
       const r = await api.importFolloweeSubscriptions();
       await loadSubs();
-      const parts = r.providers.map((p) => p.skipped ? `${p.provider}: ${p.skipped}` : p.error ? `${p.provider}: 失败` : `${p.provider}: 新增 ${p.imported}`);
       setMsg(`已导入。合计新增 ${r.totalImported}。`);
     } catch (e: unknown) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setImporting(false); }

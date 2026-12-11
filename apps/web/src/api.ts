@@ -14,32 +14,29 @@ import type {
   WorkPublic,
 } from "@erolib/shared";
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
-  if (!res.ok) {
-    let message = res.statusText;
-    try {
-      const body: unknown = await res.json();
-      if (
-        body &&
-        typeof body === "object" &&
-        "error" in body &&
-        typeof body.error === "string"
-      ) {
-        message = body.error;
-      }
-    } catch {
-      // ignore
+async function errorMessage(res: Response): Promise<string> {
+  let message = res.statusText;
+  try {
+    const body: unknown = await res.json();
+    if (
+      body &&
+      typeof body === "object" &&
+      "error" in body &&
+      typeof body.error === "string"
+    ) {
+      message = body.error;
     }
-    throw new Error(message || `HTTP ${res.status}`);
+  } catch {
+    // ignore
   }
+  return message || `HTTP ${res.status}`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const res = await fetch(path, { ...init, credentials: "include", headers });
+  if (!res.ok) throw new Error(await errorMessage(res));
   if (res.status === 204) {
     return undefined as T;
   }
@@ -61,7 +58,11 @@ export const api = {
   logout: () =>
     request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
   settings: () => request<SettingsPublic>("/api/settings"),
-  updateSettings: (body: { syncIntervalHours?: number; recentDays?: number }) =>
+  updateSettings: (body: {
+    syncIntervalHours?: number;
+    recentDays?: number;
+    dailyBonusEnabled?: boolean;
+  }) =>
     request<{ ok: boolean }>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(body),
@@ -125,7 +126,8 @@ export const api = {
       method: "POST",
       credentials: "include",
     }).then(async (res) => {
-      if (!res.ok || !res.body) throw new Error("Request failed");
+      if (!res.ok) throw new Error(await errorMessage(res));
+      if (!res.body) throw new Error("Empty response body");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -168,7 +170,6 @@ export const api = {
   }) =>
     request<LiveSubscriptionPublic>("/api/live/subscriptions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
   importFolloweeSubscriptions: () =>
@@ -182,7 +183,6 @@ export const api = {
   ) =>
     request<LiveSubscriptionPublic>(`/api/live/subscriptions/${id}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
   deleteLiveSubscription: (id: number) =>

@@ -1,10 +1,10 @@
 import { useEffect } from "react";
-import { Drawer } from "@mui/material";
-import { useThemeMode } from "../ThemeContext";
-import { ASMR } from "../theme";
+import { SwipeableDrawer } from "@mui/material";
+import { usePlayerTrack } from "../player/PlayerContext";
+import { usePlayerColors } from "../player/usePlayerColors";
 import { PlayerExpandedContent } from "./PlayerExpandedContent";
 
-/** Mobile expanded player — bottom sheet with a drag handle (asmr.one style), not a fullscreen dialog. */
+/** Mobile expanded player: bottom sheet with a drag handle (asmr.one style), not a fullscreen dialog. */
 export function MobilePlayerSheet({
   open,
   onClose,
@@ -12,8 +12,13 @@ export function MobilePlayerSheet({
   open: boolean;
   onClose: () => void;
 }) {
-  const { mode } = useThemeMode();
-  const isLight = mode === "light";
+  const track = usePlayerTrack();
+  const { sheetBg } = usePlayerColors();
+
+  // Stopped from elsewhere (e.g. lock-screen controls): don't leave an empty sheet open.
+  useEffect(() => {
+    if (open && !track) onClose();
+  }, [open, track, onClose]);
 
   // MUI's disableScrollLock can no-op if some other Modal already registered
   // body with the app-wide `disableScrollLock: true` default. Lock directly
@@ -32,26 +37,30 @@ export function MobilePlayerSheet({
   }, [open]);
 
   return (
-    <Drawer
+    // Swipe down to close (works from the handle or anywhere on the sheet while its content is scrolled to the top).
+    // Opening is done by the mini bar, so the swipe-to-open edge area is off.
+    <SwipeableDrawer
       anchor="bottom"
-      open={open}
+      open={open && track != null}
       onClose={onClose}
+      onOpen={() => {}}
+      disableSwipeToOpen
       sx={{ zIndex: 1400 }}
       slotProps={{
         paper: {
+          "aria-label": "播放器",
           sx: {
-            bgcolor: isLight ? "#ffffff" : ASMR.drawerDark,
+            bgcolor: sheetBg,
             borderTopLeftRadius: 0,
             borderTopRightRadius: 0,
             height: "100dvh",
             overflowY: "auto",
-            pt: "max(env(safe-area-inset-top, 0px), 8px)",
-            pb: "env(safe-area-inset-bottom, 0px)",
+            overscrollBehavior: "contain",
           },
         },
       }}
     >
       <PlayerExpandedContent onCollapse={onClose} variant="mobile" />
-    </Drawer>
+    </SwipeableDrawer>
   );
 }

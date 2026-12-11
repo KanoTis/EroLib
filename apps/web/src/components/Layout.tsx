@@ -17,7 +17,7 @@ import { PcPlayerPanel } from "./PcPlayerPanel";
 import { MiniPlayerBar } from "./MiniPlayerBar";
 import { MobilePlayerSheet } from "./MobilePlayerSheet";
 import { useGoBack } from "../navigation";
-import { usePlayer } from "../player/PlayerContext";
+import { usePlayerTrack } from "../player/PlayerContext";
 import { useThemeMode } from "../ThemeContext";
 import { ASMR } from "../theme";
 
@@ -88,7 +88,8 @@ export function Layout({
     setDesktopNavOpen(false);
   }, []);
 
-  const { track } = usePlayer();
+  // Track only: Layout must not re-render on status/queue/progress changes.
+  const track = usePlayerTrack();
   const { mode } = useThemeMode();
   const isLight = mode === "light";
   const canGoBack = location.pathname !== "/";

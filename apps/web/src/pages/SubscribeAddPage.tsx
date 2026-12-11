@@ -76,7 +76,7 @@ export function SubscribeAddPage() {
             </FormControl>
             <TextField label="关键词" value={query} onChange={(e) => setQuery(e.target.value)}
               placeholder={addProvider === "otobanana" ? "username 或 UUID" : "作者名"} size="small" sx={{ flex: 1 }}
-              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void onSearch(); } }} />
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (e.nativeEvent.isComposing || e.keyCode === 229) return; void onSearch(); } }} />
           </Box>
           <Box sx={{ display: "flex", gap: 1 }}>
             <Button variant="contained" color="primary" disabled={searching || !query.trim()} onClick={() => { void onSearch(); }}>

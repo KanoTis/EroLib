@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Box, type SxProps, type Theme } from "@mui/material";
+import { usePrefersReducedMotion } from "../player/reducedMotion";
 
-/** Single-line text that auto-scrolls when it overflows its container; static ellipsis otherwise. */
+/**
+ * Single-line text that auto-scrolls when it overflows its container; static
+ * ellipsis otherwise, and always static when the user prefers reduced motion.
+ */
 export function MarqueeText({
   children,
   sx,
@@ -13,6 +17,7 @@ export function MarqueeText({
   gap?: number;
   speedPxPerSec?: number;
 }) {
+  const reduceMotion = usePrefersReducedMotion();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const textRef = useRef<HTMLSpanElement | null>(null);
   const [overflowing, setOverflowing] = useState(false);
@@ -21,7 +26,7 @@ export function MarqueeText({
   useEffect(() => {
     const container = containerRef.current;
     const text = textRef.current;
-    if (!container || !text) return;
+    if (reduceMotion || !container || !text) return;
 
     const measure = () => {
       const over = text.scrollWidth > container.clientWidth + 1;
@@ -36,7 +41,18 @@ export function MarqueeText({
     ro.observe(container);
     ro.observe(text);
     return () => ro.disconnect();
-  }, [children, gap, speedPxPerSec]);
+  }, [children, gap, speedPxPerSec, reduceMotion]);
+
+  if (reduceMotion) {
+    return (
+      <Box
+        title={children}
+        sx={{ overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis", width: "100%", ...sx }}
+      >
+        {children}
+      </Box>
+    );
+  }
 
   return (
     <Box ref={containerRef} sx={{ overflow: "hidden", whiteSpace: "nowrap", width: "100%", ...sx }}>

@@ -51,7 +51,7 @@ export function AuthorAvatar({
   const showImage = hasAvatar && !imgFailed;
   const seed = hashSeed(`${provider}:${authorId}`);
   const palette = PALETTES[seed % PALETTES.length]!;
-  const [c0, c1] = palette;
+  const [c0] = palette;
   const glyph = initialGlyph(displayName, authorId);
 
   const px = size === "lg" ? 112 : size === "sm" ? 40 : 72;

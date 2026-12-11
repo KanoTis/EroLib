@@ -9,7 +9,6 @@ import { CoverImage } from "./CoverImage";
 import { AuthorLink } from "./AuthorLink";
 import { MetaRow, providerLabel } from "./LibraryMeta";
 import { useThemeMode } from "../ThemeContext";
-import { ASMR } from "../theme";
 
 export type LibraryItem =
   | { kind: "vod"; key: string; work: WorkPublic }
@@ -48,7 +47,6 @@ export function MediaItem({
   const isLight = mode === "light";
   const isSmall = viewMode === "small";
   const isList = viewMode === "list";
-  const listSurface = isLight ? "#fff" : ASMR.drawerDark;
 
   if (item.kind === "live") {
     const m = item.media;

@@ -148,6 +148,8 @@ export interface SyncRunPublic {
 
 export interface SettingsPublic {
   syncIntervalHours: number;
+  /** Otobanana daily login bonus auto-claim. On by default. */
+  dailyBonusEnabled: boolean;
   /** Library page "最近入库" rail: only show items published within this many days. 0 = unlimited. */
   recentDays: number;
   dataDir: string;
