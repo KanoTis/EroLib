@@ -23,6 +23,17 @@ export interface Provider {
     session: Session,
     authorId: string,
   ): AsyncIterable<RemoteWorkRef>;
+  /**
+   * Optional: newest site-wide works that belong to the given author
+   * identities. Used to catch renames/aliases that name-based author pages
+   * cannot see. Stops at `sinceWorkId` (newest already known).
+   */
+  listLatestWorks?(
+    session: Session,
+    sinceWorkId: number,
+    maxPages: number,
+    authorIds: string[],
+  ): AsyncIterable<RemoteWorkRef>;
   getWork(session: Session, workId: string): Promise<WorkMetadata>;
   download(
     session: Session,

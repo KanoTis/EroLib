@@ -3,6 +3,12 @@
 > 分析日期: 2026-07-11
 > 目标: 完整分析网站数据获取方式，无需再次抓包即可开发 Provider
 
+> **2026-12 更新**（task 7，详见本地 `docs/koekoe/`）：
+> - 作者作品用 `auto_play.php?word=<显示名>&g=1|2|3`，一次返回全部（含 list/archive 不含的「リクエストレス」）；`search.php?m=1` 只是精确名分页。
+> - 音频按 ID 分目录：`<161300` 用 `/sound/old/<id>.mp3`，`≥161300` 用 `/sound/upload/<id>.mp3`；已删作品 detail 404 后音频可能仍在线。
+> - Twitter 登录回调是 `/id/regist.php`（不是 callback.php），`login_token` 30 天；已授权账号只需 `auth_token`。
+> - 站点无关注作者/收藏用户功能；作者只有显示名 + `◆trip` / `◇ID_n`，且两者不可检索。
+
 ---
 
 ## 一、整体架构

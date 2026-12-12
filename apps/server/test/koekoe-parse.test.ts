@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  audioUrlForId,
+  extractKoeKoeCallback,
   koeKoeAuthorMatches,
   koeKoeAuthorSearchBase,
+  koeKoeStableKey,
   normalizeKoeKoeAuthorKey,
   parseAuthorSearchHits,
+  parseAutoPlayIds,
   parseDetail,
   parseListCards,
   parseNextListPage,
@@ -141,6 +145,29 @@ describe("koekoe parseDetail", () => {
     assert.equal(meta.title, "1");
     assert.equal(meta.coverUrl, null);
   });
+
+  it("keeps the old media directory and derives it when the source is absent", () => {
+    const oldHtml = `
+      <h2>旧作品</h2>
+      <audio><source src="//file.koe-koe.com/sound/old/100000.mp3" type="audio/mp3"></audio>
+    `;
+    assert.equal(
+      parseDetail(oldHtml, "100000").audioUrl,
+      "https://file.koe-koe.com/sound/old/100000.mp3",
+    );
+    assert.equal(
+      parseDetail("<h2>旧作品</h2>", "100000").audioUrl,
+      "https://file.koe-koe.com/sound/old/100000.mp3",
+    );
+    assert.equal(
+      audioUrlForId("161299"),
+      "https://file.koe-koe.com/sound/old/161299.mp3",
+    );
+    assert.equal(
+      audioUrlForId("161300"),
+      "https://file.koe-koe.com/sound/upload/161300.mp3",
+    );
+  });
 });
 
 describe("koekoe parseListCards / parseNextListPage", () => {
@@ -242,6 +269,32 @@ describe("koekoe parseListCards / parseNextListPage", () => {
   });
 });
 
+describe("koekoe auto_play / OAuth helpers", () => {
+  it("collects every ids[] entry in page order", () => {
+    const html = `
+      <input type="hidden" name="ids[]" value="632093">
+      <input type="hidden" name="ids[]" value="616707">
+      <input type="hidden" name="ids[]" value="632093">
+      <input type="hidden" name="ids[]" value="561279">
+    `;
+    assert.deepEqual(parseAutoPlayIds(html), ["632093", "616707", "561279"]);
+    assert.deepEqual(parseAutoPlayIds("<p>no works</p>"), []);
+  });
+
+  it("reads the callback link from an already-authorized X page", () => {
+    const html = `
+      <a href="https://koe-koe.com/id/regist.php?oauth_token=abc&amp;oauth_verifier=def">
+        アプリに戻る
+      </a>
+    `;
+    assert.equal(
+      extractKoeKoeCallback(html),
+      "https://koe-koe.com/id/regist.php?oauth_token=abc&oauth_verifier=def",
+    );
+    assert.equal(extractKoeKoeCallback("<form>authorize</form>"), null);
+  });
+});
+
 describe("koekoe author identity helpers", () => {
   it("normalizes trip slash forms and trims", () => {
     assert.equal(
@@ -275,6 +328,13 @@ describe("koekoe author identity helpers", () => {
     assert.equal(koeKoeAuthorMatches("alice◆trip1", "alice"), true);
     assert.equal(koeKoeAuthorMatches("bob", "alice"), false);
     assert.equal(koeKoeAuthorMatches(null, "alice"), false);
+  });
+
+  it("keeps the stable nan id / trip part for rename detection", () => {
+    assert.equal(koeKoeStableKey("なつです◇ID_76293"), "nan:76293");
+    assert.equal(koeKoeStableKey("黒猫◆_HV2b6TqMw"), "trip:/HV2b6TqMw");
+    assert.equal(koeKoeStableKey("改名しても◇ID_76293"), "nan:76293");
+    assert.equal(koeKoeStableKey("alice"), null);
   });
 });
 

@@ -22,12 +22,55 @@ const BASE = "https://koe-koe.com";
 const FILE_BASE = "https://file.koe-koe.com";
 const REQUEST_GAP_MS = 1500;
 
-function audioUrlForId(id: string): string {
-  return `${FILE_BASE}/sound/upload/${id}.mp3`;
+/**
+ * Audio moved from /sound/old to /sound/upload at this id. The site's own
+ * auto_play JS still says 148128, but probing puts the last old file at
+ * 161299 and the first upload file at 161305 (161300-161304 empty).
+ */
+const OLD_AUDIO_MAX_ID = 161300;
+
+export function audioUrlForId(id: string): string {
+  const n = Number.parseInt(id, 10);
+  const dir = Number.isFinite(n) && n < OLD_AUDIO_MAX_ID ? "old" : "upload";
+  return `${FILE_BASE}/sound/${dir}/${id}.mp3`;
 }
 
 function detailUrl(id: string): string {
   return `${BASE}/detail.php?n=${encodeURIComponent(id)}`;
+}
+
+function audioCandidateUrls(id: string): string[] {
+  const primary = audioUrlForId(id);
+  const n = Number.parseInt(id, 10);
+  const alternate =
+    Number.isFinite(n) && n < OLD_AUDIO_MAX_ID
+      ? `${FILE_BASE}/sound/upload/${id}.mp3`
+      : `${FILE_BASE}/sound/old/${id}.mp3`;
+  return [primary, alternate];
+}
+
+/** Deleted works keep their audio file for a while; probe both media dirs. */
+async function findAvailableAudioUrl(id: string): Promise<string | null> {
+  for (const url of audioCandidateUrls(id)) {
+    try {
+      const res = await fetch(url, {
+        method: "HEAD",
+        headers: { "User-Agent": DEFAULT_UA },
+      });
+      const type = res.headers.get("content-type") ?? "";
+      const length = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+      if (
+        res.ok &&
+        !/text\/html/i.test(type) &&
+        (!Number.isFinite(length) || length > 0)
+      ) {
+        return url;
+      }
+    } catch {
+      // try the next path
+    }
+  }
+  return null;
 }
 function requireCookie(session: Session): string {
   const { cookieHeader } = sessionData(session);
@@ -95,10 +138,6 @@ async function loginWithTwitter(xCookie: string): Promise<Session> {
       "X cookie missing auth_token (paste the full browser Cookie for x.com)",
     );
   }
-  if (!/(?:^|;\s*)ct0=/i.test(cookie)) {
-    throw new Error("X cookie missing ct0 (needed for the authorize POST)");
-  }
-
   // 1. Ask koe-koe for the Twitter authorize URL (sets PHPSESSID).
   const start = await fetch(`${BASE}/id/geturl.php`, {
     headers: { "User-Agent": DEFAULT_UA },
@@ -130,40 +169,67 @@ async function loginWithTwitter(xCookie: string): Promise<Session> {
     if (/action=["']https:\/\/x\.com\/i\/flow\/login["']/i.test(html)) {
       throw new Error("X cookie expired or invalid (login required)");
     }
-    const authenticity =
-      /<input[^>]*name=["']authenticity_token["'][^>]*value=["']([^"']+)["']/i.exec(
-        html,
-      )?.[1] ?? "";
-    const oauthToken =
-      /<input[^>]*name=["']oauth_token["'][^>]*value=["']([^"']+)["']/i.exec(
-        html,
-      )?.[1] ?? new URL(startUrl).searchParams.get("oauth_token") ?? "";
-    if (!authenticity || !oauthToken) {
-      throw new Error(
-        "X authorize form not found (cookie may be missing ct0)",
-      );
-    }
-    const body = new URLSearchParams({
-      authenticity_token: decodeHtmlEntities(authenticity),
-      oauth_token: oauthToken,
-    });
-    const res = await fetch("https://api.twitter.com/oauth/authorize", {
-      method: "POST",
-      headers: {
-        "User-Agent": DEFAULT_UA,
-        Accept: "text/html,application/xhtml+xml",
-        Cookie: cookie,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "x-csrf-token": /(?:^|;\s*)ct0=([^;]+)/i.exec(cookie)?.[1] ?? "",
-        Origin: "https://x.com",
-        Referer: startUrl,
-      },
-      body,
-      redirect: "manual",
-    });
-    callbackUrl = res.headers.get("location") ?? "";
+    // An X account that already authorized koe-koe skips the form and links
+    // straight back to /id/regist.php. Only first-time authorization needs
+    // the form POST (and ct0).
+    callbackUrl = extractKoeKoeCallback(html) ?? "";
     if (!callbackUrl) {
-      throw new Error(`X authorize failed (HTTP ${res.status})`);
+      const formHtml =
+        /<form[^>]*oauth\/(?:authorize|authenticate)[\s\S]*?<\/form>/i.exec(
+          html,
+        )?.[0] ?? html;
+      const formAction =
+        /<form[^>]*action=["']([^"']*oauth\/(?:authorize|authenticate)[^"']*)["']/i.exec(
+          html,
+        )?.[1];
+      const inputs = new Map<string, string>();
+      const inputRe = /<input\b[^>]*>/gi;
+      let input: RegExpExecArray | null;
+      while ((input = inputRe.exec(formHtml)) !== null) {
+        const tag = input[0];
+        if (/\btype=["'](?:submit|button|image)["']/i.test(tag)) continue;
+        const inputName = /\bname=["']([^"']+)["']/i.exec(tag)?.[1];
+        if (!inputName) continue;
+        const value = /\bvalue=["']([^"']*)["']/i.exec(tag)?.[1] ?? "";
+        inputs.set(decodeHtmlEntities(inputName), decodeHtmlEntities(value));
+      }
+      const oauthToken =
+        inputs.get("oauth_token") ??
+        new URL(startUrl).searchParams.get("oauth_token") ??
+        "";
+      if (!inputs.get("authenticity_token") || !oauthToken) {
+        throw new Error("X authorize form not found (cookie may be expired)");
+      }
+      const ct0 = /(?:^|;\s*)ct0=([^;]+)/i.exec(cookie)?.[1];
+      if (!ct0) {
+        throw new Error(
+          "X cookie missing ct0 (needed for first-time authorization)",
+        );
+      }
+      inputs.set("oauth_token", oauthToken);
+      const body = new URLSearchParams();
+      for (const [key, value] of inputs) body.set(key, value);
+      const action = formAction
+        ? new URL(decodeHtmlEntities(formAction), startUrl).toString()
+        : "https://api.twitter.com/oauth/authorize";
+      const res = await fetch(action, {
+        method: "POST",
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Accept: "text/html,application/xhtml+xml",
+          Cookie: cookie,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "x-csrf-token": ct0,
+          Origin: "https://x.com",
+          Referer: startUrl,
+        },
+        body,
+        redirect: "manual",
+      });
+      callbackUrl = res.headers.get("location") ?? "";
+      if (!callbackUrl) {
+        throw new Error(`X authorize failed (HTTP ${res.status})`);
+      }
     }
   }
 
@@ -207,6 +273,31 @@ async function loginWithTwitter(xCookie: string): Promise<Session> {
     );
   }
   return { provider: "koekoe", data: { cookieHeader: my.cookieHeader } };
+}
+
+export function parseAutoPlayIds(html: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const tagRe = /<input\b[^>]*>/gi;
+  let tag: RegExpExecArray | null;
+  while ((tag = tagRe.exec(html)) !== null) {
+    if (!/\bname=["']ids\[\]["']/i.test(tag[0])) continue;
+    const id = /\bvalue=["'](\d+)["']/i.exec(tag[0])?.[1];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+/** koe-koe callback link on an already-authorized X page. */
+export function extractKoeKoeCallback(html: string): string | null {
+  const absolute =
+    /https:\/\/koe-koe\.com\/id\/regist\.php\?[^"'\s<]+/i.exec(html)?.[0];
+  if (absolute) return decodeHtmlEntities(absolute);
+  const href =
+    /href=["']([^"']*\/id\/regist\.php\?[^"']+)["']/i.exec(html)?.[1];
+  return href ? new URL(decodeHtmlEntities(href), BASE).toString() : null;
 }
 
 export function parseBookmarkIds(html: string): string[] {
@@ -442,22 +533,18 @@ function pickAuthor(html: string): {
 export function parseDetail(html: string, workId: string): WorkMetadata {
   const title = pickTitle(html, workId);
 
-  const sourceMatch =
-    /<source[^>]+src=["']([^"']+)["'][^>]*>/i.exec(html) ??
-    /file\.koe-koe\.com\/sound\/upload\/(\d+)\.mp3/i.exec(html);
-
   let audioUrl = audioUrlForId(workId);
-  if (sourceMatch?.[1]) {
-    const src = sourceMatch[1];
-    audioUrl = src.startsWith("//")
-      ? `https:${src}`
-      : src.startsWith("http")
-        ? src
-        : audioUrlForId(workId);
-  } else if (sourceMatch?.[0] && !sourceMatch[1]) {
-    // matched bare file.koe-koe path with capture group only on id form
-    const idOnly = /file\.koe-koe\.com\/sound\/upload\/(\d+)\.mp3/i.exec(html);
-    if (idOnly?.[1]) audioUrl = audioUrlForId(idOnly[1]);
+  const source = /<source[^>]+src=["']([^"']+)["'][^>]*>/i.exec(html)?.[1];
+  if (source) {
+    audioUrl = source.startsWith("//")
+      ? `https:${source}`
+      : /^https?:/i.test(source)
+        ? source
+        : new URL(source, BASE).toString();
+  } else {
+    const bare =
+      /file\.koe-koe\.com\/sound\/(?:old|upload)\/(\d+)\.mp3/i.exec(html);
+    if (bare?.[1]) audioUrl = audioUrlForId(bare[1]);
   }
 
   const author = pickAuthor(html);
@@ -747,6 +834,16 @@ function hasTripOrNanMarker(normalizedId: string): boolean {
   return /(?:◆|◇ID_\d+)/u.test(normalizedId);
 }
 
+/** Stable part of a koe-koe author identity: nan id, then trip, else null. */
+export function koeKoeStableKey(authorId: string): string | null {
+  const norm = normalizeKoeKoeAuthorKey(authorId);
+  const nan = /◇ID_(\d+)/u.exec(norm);
+  if (nan?.[1]) return `nan:${nan[1]}`;
+  const trip = /◆([^\s:：]+)/u.exec(norm);
+  if (trip?.[1]) return `trip:${trip[1]}`;
+  return null;
+}
+
 /**
  * Whether a list-card author matches a subscription authorId.
  * - Exact match after normalize (◆_ ↔ ◆/).
@@ -1029,8 +1126,10 @@ export const koekoeProvider: Provider = {
     session: Session,
     authorId: string,
   ): AsyncIterable<RemoteWorkRef> {
-    // Author search is public (m=1); cookie optional but refreshed when present.
-    // Site returns 0 results when m=1 without g, or when word is full trip id.
+    // auto_play.php is the de facto author page: one request per
+    // (display name, gender) returns every work, including リクエストレス
+    // entries that list.php/archive.php omit. It still needs the ◆/◇ marker
+    // filter because display names are shared by unrelated authors.
     let cookie = sessionData(session).cookieHeader ?? "";
     const name = authorId.trim();
     if (!name) throw new Error("Koe-koe author name required");
@@ -1039,47 +1138,85 @@ export const koekoeProvider: Provider = {
     if (!searchWord) throw new Error("Koe-koe author name required");
 
     const seen = new Set<string>();
-    const MAX_PAGES = 200;
-    // g=1 female, g=2 male — must pass g with m=1 or the site returns empty.
-    const genders = ["1", "2"] as const;
+    // A work has one gender, but one person can post to all three.
+    const genders = ["1", "2", "3"] as const;
 
     for (const g of genders) {
-      let pageNum = 1;
-      for (let guard = 0; guard < MAX_PAGES; guard += 1) {
-        await sleep(REQUEST_GAP_MS);
-        const qs = new URLSearchParams({
-          word: searchWord,
-          m: "1",
-          g,
-          p: String(pageNum),
-        });
-        const page = await fetchHtml(
-          `${BASE}/search.php?${qs.toString()}`,
-          cookie,
-        );
-        cookie = page.cookieHeader || cookie;
-        if (page.status >= 400) {
-          throw new Error(`Koe-koe author search HTTP ${page.status}`);
-        }
-
-        const cards = parseListCards(page.html, searchWord);
-        // Empty page ends pagination. Filter may reject same-base strangers;
-        // still advance when the site has more pages so trip authors are not
-        // skipped if their works appear after other same-base rows.
-        if (cards.length === 0) break;
-
-        for (const ref of cards) {
-          if (seen.has(ref.workId)) continue;
-          const cardAuthor = ref.authorId ?? ref.authorName;
-          if (!koeKoeAuthorMatches(cardAuthor, name)) continue;
-          seen.add(ref.workId);
-          yield ref;
-        }
-
-        const next = parseNextListPage(page.html, pageNum);
-        if (next == null || next <= pageNum) break;
-        pageNum = next;
+      await sleep(REQUEST_GAP_MS);
+      const qs = new URLSearchParams({ word: searchWord, g });
+      const page = await fetchHtml(
+        `${BASE}/auto_play.php?${qs.toString()}`,
+        cookie,
+      );
+      cookie = page.cookieHeader || cookie;
+      if (page.status >= 400) {
+        throw new Error(`Koe-koe author list HTTP ${page.status}`);
       }
+
+      const cards = parseListCards(page.html, searchWord);
+      const byId = new Map(cards.map((card) => [card.workId, card]));
+      const ids = parseAutoPlayIds(page.html);
+      const ordered = ids.length > 0 ? ids : cards.map((card) => card.workId);
+
+      for (const workId of ordered) {
+        if (seen.has(workId)) continue;
+        const ref: RemoteWorkRef = byId.get(workId) ?? {
+          provider: "koekoe",
+          workId,
+          authorId: searchWord,
+          authorName: searchWord,
+        };
+        const cardAuthor = ref.authorId ?? ref.authorName;
+        if (!koeKoeAuthorMatches(cardAuthor, name)) continue;
+        seen.add(workId);
+        yield ref;
+      }
+    }
+
+    if (cookie) session.data.cookieHeader = cookie;
+  },
+
+  async *listLatestWorks(
+    session: Session,
+    sinceWorkId: number,
+    maxPages: number,
+    authorIds: string[],
+  ): AsyncIterable<RemoteWorkRef> {
+    // Global newest stream (mixed genders, 10/page). It is the only way to
+    // see an author's works after a rename, because author pages match the
+    // current display name only. Filter by the stable ◆/◇ part.
+    const keys = new Set(
+      authorIds.map(koeKoeStableKey).filter((key): key is string => !!key),
+    );
+    if (keys.size === 0) return;
+
+    let cookie = sessionData(session).cookieHeader ?? "";
+    for (let pageNum = 1; pageNum <= maxPages; pageNum += 1) {
+      await sleep(REQUEST_GAP_MS);
+      const page = await fetchHtml(
+        `${BASE}/search.php?word=&p=${pageNum}`,
+        cookie,
+      );
+      cookie = page.cookieHeader || cookie;
+      if (page.status >= 400) {
+        throw new Error(`Koe-koe latest stream HTTP ${page.status}`);
+      }
+
+      const cards = parseListCards(page.html);
+      if (cards.length === 0) break;
+
+      let reachedKnown = false;
+      for (const ref of cards) {
+        const id = Number.parseInt(ref.workId, 10);
+        if (Number.isFinite(id) && id <= sinceWorkId) {
+          reachedKnown = true;
+          break;
+        }
+        const key = koeKoeStableKey(ref.authorId ?? "");
+        if (key && keys.has(key)) yield ref;
+      }
+      if (reachedKnown) break;
+      if (parseNextListPage(page.html, pageNum) == null) break;
     }
 
     if (cookie) session.data.cookieHeader = cookie;
@@ -1089,6 +1226,24 @@ export const koekoeProvider: Provider = {
     const cookie = requireCookie(session);
     await sleep(REQUEST_GAP_MS);
     const page = await fetchHtml(detailUrl(workId), cookie);
+    if (page.status === 404 || page.status === 410) {
+      // The detail page is gone but the media file often survives. Keep the
+      // local title/author from the caller and download by id.
+      const audioUrl = await findAvailableAudioUrl(workId);
+      if (audioUrl) {
+        return {
+          provider: "koekoe",
+          workId,
+          authorId: null,
+          title: "",
+          audioUrl,
+          coverUrl: null,
+          sourceUrl: detailUrl(workId),
+          createdAt: null,
+          extra: { deleted: true },
+        };
+      }
+    }
     if (page.status >= 400) {
       throw new Error(`Koe-koe detail ${workId} HTTP ${page.status}`);
     }
@@ -1103,11 +1258,24 @@ export const koekoeProvider: Provider = {
   ): Promise<DownloadResult> {
     await sleep(REQUEST_GAP_MS);
     const audioTmp = path.join(cacheDir, "audio.download");
-    const audio = await fetchToFile({
-      url: work.audioUrl || audioUrlForId(work.workId),
-      destPath: audioTmp,
-      onProgress,
-    });
+    const primaryUrl = work.audioUrl || audioUrlForId(work.workId);
+    const fallbackUrl = audioUrlForId(work.workId);
+    const urls = primaryUrl === fallbackUrl ? [primaryUrl] : [primaryUrl, fallbackUrl];
+    let audio: Awaited<ReturnType<typeof fetchToFile>> | null = null;
+    let lastError: unknown = null;
+    for (const url of urls) {
+      try {
+        audio = await fetchToFile({ url, destPath: audioTmp, onProgress });
+        break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (!audio) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(`Koe-koe audio download failed for ${work.workId}`);
+    }
     const audioExt = audio.ext === "bin" ? "mp3" : audio.ext;
     const audioFinal = path.join(cacheDir, `audio.${audioExt}`);
     await renameOrCopy(audio.path, audioFinal);

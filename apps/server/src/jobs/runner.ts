@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import path from "node:path";
 import type { ProviderId, WorkStatus } from "@erolib/shared";
 import type { AppConfig } from "../config.js";
@@ -225,6 +225,43 @@ export function createJobRunner(
           ),
         );
 
+      // Koe-koe has no follow endpoint and no searchable user id, so a rename
+      // hides new works from name-based author pages. Scan the global newest
+      // stream for the stable ◆/◇ keys and catch those works anyway.
+      if (provider.listLatestWorks && authorSubs.length > 0) {
+        try {
+          const [latest] = await db
+            .select({
+              maxId: sql<number | null>`MAX(CAST(${works.workId} AS INTEGER))`,
+            })
+            .from(works)
+            .where(eq(works.provider, providerId));
+          const sinceWorkId = Number(latest?.maxId ?? 0);
+          const maxPages = Math.min(
+            50,
+            Math.max(
+              3,
+              Math.ceil(
+                (Math.max(1, config.syncIntervalHours) * 120) / 24 / 10,
+              ) + 2,
+            ),
+          );
+          for await (const ref of provider.listLatestWorks(
+            session,
+            sinceWorkId,
+            maxPages,
+            authorSubs.map((sub) => sub.authorId),
+          )) {
+            const r = await upsertWorkFromRef(providerId, ref, false);
+            if (r.discovered) discovered += 1;
+            if (r.enqueued) enqueued += 1;
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          authorErrors.push(`latest stream: ${message}`);
+        }
+      }
+
       for (const sub of authorSubs) {
         try {
           for await (const ref of provider.listAuthorWorks(
@@ -407,7 +444,24 @@ export function createJobRunner(
     try {
       const provider = getProvider(work.provider as ProviderId);
       const session = await ensureSession(account);
-      const meta = await provider.getWork(session, work.workId);
+      const fetched = await provider.getWork(session, work.workId);
+      // A deleted koe-koe work can still have its media online; keep the local
+      // metadata instead of overwriting it with the empty placeholder.
+      const meta = fetched.extra?.deleted
+        ? {
+            ...fetched,
+            title: work.title || work.workId,
+            authorId: work.authorId,
+            authorName: work.authorName ?? undefined,
+            description: work.description ?? undefined,
+            createdAt: work.publishedAt ?? null,
+          }
+        : fetched;
+      if (fetched.extra?.deleted) {
+        console.warn(
+          `[koekoe] ${work.workId} detail gone; restored audio by id`,
+        );
+      }
       const result = await provider.download(
         session,
         meta,
@@ -623,6 +677,9 @@ export function createJobRunner(
     const provider = getProvider(providerId);
     const session = await ensureSession(account);
     const meta = await provider.getWork(session, work.workId);
+    if (meta.extra?.deleted) {
+      return { ok: true, warning: "源站已删除，保留本地元数据" };
+    }
 
     const authorId = resolveAuthorId(meta.authorId ?? work.authorId);
     const media = mediaWorkDir(
