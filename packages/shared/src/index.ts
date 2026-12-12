@@ -150,6 +150,10 @@ export interface SettingsPublic {
   syncIntervalHours: number;
   /** Otobanana daily login bonus auto-claim. On by default. */
   dailyBonusEnabled: boolean;
+  /** Last daily-bonus check outcome, "<local time> <message>"; null before the first run. */
+  dailyBonusLog: string | null;
+  /** Next 00:00 JST claim window (ISO); null while disabled or retrying. */
+  dailyBonusNextAt: string | null;
   /** Library page "最近入库" rail: only show items published within this many days. 0 = unlimited. */
   recentDays: number;
   dataDir: string;

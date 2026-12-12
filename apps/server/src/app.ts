@@ -390,6 +390,8 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       ),
       recentDays: Number(map.get("recentDays") ?? 7),
       dailyBonusEnabled: map.get("dailyBonusEnabled") !== "0",
+      dailyBonusLog: map.get("dailyBonusLog") ?? null,
+      dailyBonusNextAt: map.get("dailyBonusNextAt") ?? null,
       dataDir: config.dataDir,
       mediaDir: config.mediaDir,
       cacheDir: config.cacheDir,

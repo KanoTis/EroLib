@@ -135,7 +135,7 @@ export function SettingsPage() {
           <CardContent>
             <Typography variant="h6" gutterBottom>每日签到</Typography>
             <Typography variant="body2" color="text.disabled" sx={{ mb: 1 }}>
-              自动领取 Otobanana 每日登录奖励；每 30 分钟检查一次，当天已领取则跳过。
+              每天 00:00 JST 后自动领取 Otobanana 每日登录奖励；当天已领取则等到次日。
             </Typography>
             <FormControlLabel
               control={
@@ -157,6 +157,16 @@ export function SettingsPage() {
               }
               label={settings.dailyBonusEnabled ? "已开启" : "已关闭"}
             />
+            <Box sx={{ mt: 1, display: "flex", gap: 2, flexWrap: "wrap" }}>
+              {settings.dailyBonusLog && (
+                <Typography variant="caption" color="text.disabled">
+                  最近一次：{settings.dailyBonusLog}
+                </Typography>
+              )}
+              {settings.dailyBonusEnabled && settings.dailyBonusNextAt && (
+                <DailyBonusCountdown nextAt={settings.dailyBonusNextAt} />
+              )}
+            </Box>
           </CardContent>
         </Card>
       )}
@@ -339,5 +349,31 @@ export function SettingsPage() {
         </CardContent>
       </Card>
     </Box>
+  );
+}
+
+/** Live "next claim" countdown, isolated so the settings page stays static. */
+function DailyBonusCountdown({ nextAt }: { nextAt: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const target = Date.parse(nextAt);
+  const remainingMs = Number.isFinite(target) ? Math.max(0, target - now) : 0;
+  const totalSeconds = Math.floor(remainingMs / 1000);
+  const countdown = [
+    Math.floor(totalSeconds / 3600),
+    Math.floor((totalSeconds % 3600) / 60),
+    totalSeconds % 60,
+  ]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+
+  return (
+    <Typography variant="caption" color="text.disabled">
+      {remainingMs > 0 ? `下次可领取：あと ${countdown}` : "现在可以领取"}
+    </Typography>
   );
 }
